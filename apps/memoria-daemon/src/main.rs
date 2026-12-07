@@ -752,28 +752,46 @@ async fn scan_local_cli_sessions(
         let home = dirs::home_dir().unwrap_or_default();
         let mut roots = Vec::new();
         if source == "all" || source == "claude" {
-            roots.push(("Claude Code", home.join(".claude").join("projects")));
+            roots.push(("Claude Code", home.join(".claude").join("projects"), false));
         }
         if source == "all" || source == "codeagent" {
-            roots.push(("CodeAgentCLI", home.join(".cac").join("projects")));
+            roots.push(("CodeAgentCLI", home.join(".cac").join("projects"), false));
+        }
+        if source == "all" || source == "codex" {
+            roots.push(("Codex CLI", home.join(".codex").join("sessions"), false));
+        }
+        if source == "all" || source == "antigravity" {
+            roots.push(("Antigravity", home.join(".gemini").join("antigravity").join("brain"), true));
         }
         let existing = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
         let mut scanned_files = 0usize;
         let mut proposals_all = Vec::new();
         let mut created_all = Vec::new();
 
-        for (label, root) in roots {
+        for (label, root, only_transcript_name) in roots {
             if !root.is_dir() {
                 continue;
             }
-            for path in walk_local_jsonl(&root, 20) {
-                let Ok(content) = std::fs::read_to_string(&path) else { continue };
+            for path in walk_local_jsonl(&root, 20, only_transcript_name) {
+                let content = read_jsonl_capped(&path, 2 * 1024 * 1024, 64 * 1024);
+                if content.trim().is_empty() {
+                    continue;
+                }
                 scanned_files += 1;
-                let sid = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("scan-{}", &new_id()[..8]));
+                let sid = if only_transcript_name {
+                    // ~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+                    path.ancestors()
+                        .nth(3)
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .map(|s| format!("ag-{}", &s[..s.len().min(12)]))
+                        .unwrap_or_else(|| format!("scan-{}", &new_id()[..8]))
+                } else {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("scan-{}", &new_id()[..8]))
+                };
                 let (events, proposals) = distill_transcript(
                     &content,
                     &st2.user_id,
@@ -825,7 +843,7 @@ async fn scan_local_cli_sessions(
     Ok(Json(out))
 }
 
-fn walk_local_jsonl(dir: &std::path::Path, max_files: usize) -> Vec<PathBuf> {
+fn walk_local_jsonl(dir: &std::path::Path, max_files: usize, only_transcript_name: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
@@ -836,10 +854,18 @@ fn walk_local_jsonl(dir: &std::path::Path, max_files: usize) -> Vec<PathBuf> {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.is_dir() {
+                    if only_transcript_name
+                        && p.file_name().and_then(|s| s.to_str()) == Some("chunks")
+                    {
+                        continue;
+                    }
                     stack.push(p);
                 } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                     let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                     if fname.ends_with(".feedback.jsonl") {
+                        continue;
+                    }
+                    if only_transcript_name && fname != "transcript.jsonl" {
                         continue;
                     }
                     out.push(p);
@@ -848,6 +874,28 @@ fn walk_local_jsonl(dir: &std::path::Path, max_files: usize) -> Vec<PathBuf> {
                     }
                 }
             }
+        }
+    }
+    out
+}
+
+/// 流式按行读取 JSONL，跳过超长二进制/图片/源码倾倒行，限制总读取体积防止大文件 OOM。
+fn read_jsonl_capped(path: &std::path::Path, max_total_bytes: usize, max_line_bytes: usize) -> String {
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = std::fs::File::open(path) else { return String::new() };
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut out = String::new();
+    let mut line = String::new();
+    while out.len() < max_total_bytes {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(n) => {
+                if n <= max_line_bytes {
+                    out.push_str(&line);
+                }
+            }
+            Err(_) => break,
         }
     }
     out

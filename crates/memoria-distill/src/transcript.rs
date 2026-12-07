@@ -79,8 +79,144 @@ fn parse_jsonl_turns(
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        let top_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+
+        // 1) Antigravity transcript.jsonl 格式（USER_INPUT / PLANNER_RESPONSE / GENERIC）
+        if top_type == "USER_INPUT" {
+            if let Some(raw_c) = v.get("content").and_then(|x| x.as_str()) {
+                let text = clean_antigravity_user_input(raw_c);
+                if !text.is_empty() {
+                    turns.push(format!("User: {text}"));
+                    events.push(AgentEvent {
+                        event_id: new_id(),
+                        user_id: user_id.to_string(),
+                        team_id: None,
+                        repo_id: repo_id.map(|s| s.to_string()),
+                        session_id: session_id.to_string(),
+                        task_id: None,
+                        agent_type: "antigravity".into(),
+                        event_type: EventType::PromptSubmitted,
+                        timestamp: Utc::now(),
+                        payload: json!({ "prompt": text }),
+                    });
+                }
+            }
+            continue;
+        }
+        if top_type == "PLANNER_RESPONSE" {
+            if let Some(text) = v.get("content").and_then(|x| x.as_str()) {
+                let t = text.trim();
+                if !t.is_empty() {
+                    turns.push(format!("Assistant: {}", truncate(t, 800)));
+                }
+            }
+            continue;
+        }
+        if top_type == "GENERIC" {
+            if let Some(text) = v.get("content").and_then(|x| x.as_str()) {
+                if text.contains("Command exited with code") {
+                    let failed = !text.contains("Command exited with code 0");
+                    let cleaned = clean_antigravity_cmd_output(text);
+                    if !cleaned.is_empty() {
+                        events.push(AgentEvent {
+                            event_id: new_id(),
+                            user_id: user_id.to_string(),
+                            team_id: None,
+                            repo_id: repo_id.map(|s| s.to_string()),
+                            session_id: session_id.to_string(),
+                            task_id: None,
+                            agent_type: "antigravity".into(),
+                            event_type: EventType::TestCompleted,
+                            timestamp: Utc::now(),
+                            payload: json!({
+                                "status": if failed { "FAIL" } else { "PASS" },
+                                "output": cleaned.chars().take(500).collect::<String>(),
+                            }),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2) Codex CLI rollout-*.jsonl 格式（response_item -> payload.type == message / tool_output）
+        if top_type == "response_item" {
+            let ptype = v.pointer("/payload/type").and_then(|x| x.as_str()).unwrap_or("");
+            if ptype == "message" {
+                let prole = v.pointer("/payload/role").and_then(|x| x.as_str()).unwrap_or("");
+                if prole == "user" || prole == "assistant" {
+                    let text = v
+                        .pointer("/payload/content")
+                        .and_then(|c| c.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    let t = strip_codex_xml_blocks(text.trim());
+                    if t.is_empty()
+                        || t.starts_with("<environment_context>")
+                        || t.starts_with("<app-context>")
+                        || t.starts_with("<multi_agent_")
+                        || t.starts_with("<codex_internal_context")
+                        || t.starts_with("<external_codex_")
+                        || t.starts_with("[MODE:")
+                        || t.starts_with("# AGENTS.md")
+                    {
+                        continue;
+                    }
+                    if prole == "user" {
+                        turns.push(format!("User: {}", truncate(&t, 600)));
+                        events.push(AgentEvent {
+                            event_id: new_id(),
+                            user_id: user_id.to_string(),
+                            team_id: None,
+                            repo_id: repo_id.map(|s| s.to_string()),
+                            session_id: session_id.to_string(),
+                            task_id: None,
+                            agent_type: "codex".into(),
+                            event_type: EventType::PromptSubmitted,
+                            timestamp: Utc::now(),
+                            payload: json!({ "prompt": truncate(&t, 600) }),
+                        });
+                    } else {
+                        turns.push(format!("Assistant: {}", truncate(&t, 800)));
+                    }
+                }
+            } else if ptype == "custom_tool_call_output" || ptype == "function_call_output" {
+                if let Some(out) = v.pointer("/payload/output").and_then(|x| x.as_str()) {
+                    let low = out.to_lowercase();
+                    if low.contains("error") || low.contains("exit code") || low.contains("failed") {
+                        let failed = low.contains("error") || low.contains("failed");
+                        events.push(AgentEvent {
+                            event_id: new_id(),
+                            user_id: user_id.to_string(),
+                            team_id: None,
+                            repo_id: repo_id.map(|s| s.to_string()),
+                            session_id: session_id.to_string(),
+                            task_id: None,
+                            agent_type: "codex".into(),
+                            event_type: EventType::TestCompleted,
+                            timestamp: Utc::now(),
+                            payload: json!({
+                                "status": if failed { "FAIL" } else { "PASS" },
+                                "output": out.chars().take(500).collect::<String>(),
+                            }),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(top_type, "session_meta" | "event_msg" | "token_usage_record" | "SYSTEM_MESSAGE") {
+            continue;
+        }
+
+        // 3) Claude Code / CodeAgentCLI JSONL 格式
         // 跳过 CodeAgentCLI 首行 system/init 元数据与子代理 sidechain 分支
-        if v.get("type").and_then(|x| x.as_str()) == Some("system") {
+        if top_type == "system" {
             continue;
         }
         if v.get("isSidechain").and_then(|x| x.as_bool()) == Some(true) {
@@ -228,6 +364,14 @@ fn extract_from_conversation(
         problem_lines.push(strip_prefix_label(non_empty[0]));
         solution_lines.push(strip_prefix_label(non_empty[non_empty.len() - 1]));
     }
+    // 跳过仅含子代理交接套话、无真实用户问题的低信息量会话
+    if problem_lines.is_empty()
+        && solution_lines
+            .iter()
+            .all(|s| s.contains("reported to the caller") || s.len() < 12)
+    {
+        return Vec::new();
+    }
 
     let problem = if problem_lines.is_empty() {
         "历史会话工程经验沉淀".into()
@@ -293,6 +437,86 @@ fn extract_from_conversation(
         confidence: 0.78,
         reason,
     }]
+}
+
+fn clean_antigravity_user_input(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(start) = s.find("<USER_REQUEST>") {
+        let rest = &s[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = rest.find("</USER_REQUEST>") {
+            s = rest[..end].trim();
+        } else {
+            s = rest.trim();
+        }
+    }
+    if let Some(meta) = s.find("<ADDITIONAL_METADATA>") {
+        s = s[..meta].trim();
+    }
+    truncate(s, 600)
+}
+
+/// 剥离 Antigravity 工具输出头部的 Created At / Completed At / Command exited 行，保留真实报错核心行。
+fn clean_antigravity_cmd_output(raw: &str) -> String {
+    let body = raw
+        .split_once("Command output:")
+        .map(|(_, after)| after)
+        .unwrap_or(raw);
+    let mut best_lines = Vec::new();
+    for line in body.lines() {
+        let l = line.trim();
+        if l.is_empty()
+            || l.starts_with("Created At:")
+            || l.starts_with("Completed At:")
+            || l.starts_with("Command exited with code")
+            || l.starts_with("****")
+            || l.starts_with("** Visual Studio")
+            || l.starts_with("** Copyright")
+            || l.starts_with("[vcvarsall.bat]")
+        {
+            continue;
+        }
+        let low = l.to_lowercase();
+        if low.contains("error")
+            || low.contains("failed")
+            || low.contains("exception")
+            || low.contains("not found")
+            || low.contains("cannot")
+            || low.contains("denied")
+            || best_lines.is_empty()
+        {
+            best_lines.push(l);
+            if best_lines.len() >= 4 {
+                break;
+            }
+        }
+    }
+    best_lines.join("\n")
+}
+
+/// 剥离 Codex 内部 XML 注入块（如 `<codex_internal_context>...</codex_internal_context>`）。
+fn strip_codex_xml_blocks(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for tag in [
+        "codex_internal_context",
+        "external_codex_apps_open_page",
+        "environment_context",
+        "app-context",
+    ] {
+        loop {
+            let open = format!("<{tag}");
+            let close = format!("</{tag}>");
+            let Some(start) = out.find(&open) else { break };
+            if let Some(end_rel) = out[start..].find(&close) {
+                let end = start + end_rel + close.len();
+                out.replace_range(start..end, "");
+            } else {
+                // 未闭合标签：截断到行尾或结尾
+                out.truncate(start);
+                break;
+            }
+        }
+    }
+    out.trim().to_string()
 }
 
 fn strip_prefix_label(s: &str) -> String {
