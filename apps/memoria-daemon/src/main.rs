@@ -30,6 +30,7 @@ use memoria_core::{
 };
 use memoria_distill::conflict::detect_near_conflicts;
 use memoria_distill::llm::{ActiveExtractor, LlmExtractor, LlmExtractorConfig};
+use memoria_distill::skill::synthesize_skill;
 use memoria_distill::transcript::distill_transcript;
 use memoria_distill::{DistillOp, MemoryExtractor, RuleExtractor};
 use memoria_embedding::{EmbeddingConfig, EmbeddingWorker, HttpReranker, Reranker};
@@ -349,12 +350,15 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/memories/{id}/evidence", post(add_evidence))
         .route("/memories/{id}/feedback", post(feedback_memory))
+        .route("/memories/{id}/synthesize-skill", post(synthesize_local_skill))
         .route("/retrieve", post(retrieve_memories))
         .route("/search/explain", post(explain_search))
         .route("/events", post(ingest_event))
         .route("/sessions", get(list_sessions))
         .route("/sessions/import", post(import_session_transcript))
+        .route("/sessions/scan-local", post(scan_local_cli_sessions))
         .route("/sessions/{session_id}/distill", post(distill_existing_session))
+        .route("/demo/seed", post(seed_demo_memories))
         .route("/embedding/status", get(embedding_status))
         .route("/embedding/config", patch(update_embedding_config))
         .route("/embedding/test", post(test_embedding))
@@ -706,6 +710,229 @@ async fn feedback_memory(
         "memory": memory,
         "autoQuarantined": auto_quarantined,
     })))
+}
+
+async fn synthesize_local_skill(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let skill = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let Some(m) = st2
+            .store
+            .get_memory(&st2.user_id, &id)
+            .map_err(ApiError::internal)?
+        else {
+            return Err(ApiError::not_found("memory not found"));
+        };
+        Ok(synthesize_skill(&m))
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    Ok(Json(skill))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ScanLocalReq {
+    /// `"all"` | `"claude"` | `"codeagent"`
+    source: Option<String>,
+    repo_id: Option<String>,
+    #[serde(default)]
+    commit: bool,
+}
+
+async fn scan_local_cli_sessions(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ScanLocalReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let source = req.source.unwrap_or_else(|| "all".into());
+    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let home = dirs::home_dir().unwrap_or_default();
+        let mut roots = Vec::new();
+        if source == "all" || source == "claude" {
+            roots.push(("Claude Code", home.join(".claude").join("projects")));
+        }
+        if source == "all" || source == "codeagent" {
+            roots.push(("CodeAgentCLI", home.join(".cac").join("projects")));
+        }
+        let existing = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
+        let mut scanned_files = 0usize;
+        let mut proposals_all = Vec::new();
+        let mut created_all = Vec::new();
+
+        for (label, root) in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            for path in walk_local_jsonl(&root, 20) {
+                let Ok(content) = std::fs::read_to_string(&path) else { continue };
+                scanned_files += 1;
+                let sid = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("scan-{}", &new_id()[..8]));
+                let (events, proposals) = distill_transcript(
+                    &content,
+                    &st2.user_id,
+                    &sid,
+                    req.repo_id.as_deref(),
+                    &existing,
+                );
+                if req.commit {
+                    for ev in &events {
+                        let _ = st2.store.insert_event(ev);
+                    }
+                    for p in &proposals {
+                        if p.operation == DistillOp::Add {
+                            if let Ok(unit) = p.draft.clone().into_unit(&st2.user_id) {
+                                if st2.store.find_by_content_hash(&st2.user_id, &unit.content_hash)?.is_none() {
+                                    st2.store.upsert_memory(&unit)?;
+                                    for rel in detect_near_conflicts(&unit, &existing) {
+                                        let _ = st2.store.add_relation(&rel);
+                                    }
+                                    maybe_index_vector(&st2, &unit);
+                                    created_all.push(unit);
+                                }
+                            }
+                        }
+                    }
+                    let _ = st2.store.mark_session_distilled(&sid);
+                }
+                for p in proposals {
+                    proposals_all.push(json!({
+                        "source": label,
+                        "file": path.display().to_string(),
+                        "sessionId": sid,
+                        "proposal": p,
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "scannedFiles": scanned_files,
+            "proposalCount": proposals_all.len(),
+            "createdCount": created_all.len(),
+            "proposals": proposals_all,
+            "createdMemories": created_all,
+        }))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(out))
+}
+
+fn walk_local_jsonl(dir: &std::path::Path, max_files: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if out.len() >= max_files {
+            break;
+        }
+        if let Ok(rd) = std::fs::read_dir(cur) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if fname.ends_with(".feedback.jsonl") {
+                        continue;
+                    }
+                    out.push(p);
+                    if out.len() >= max_files {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn seed_demo_memories(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let created = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryUnit>> {
+        let drafts = vec![
+            MemoryDraft {
+                pool: Some(Pool::L1Repo),
+                memory_type: Some(MemoryType::Troubleshooting),
+                title: "HikariPool 连接池耗尽排查".into(),
+                problem: "高并发下 HikariPool 获取数据库连接超时 (SQLTransientConnectionException)".into(),
+                root_cause: Some("业务分支提前 return 未关闭手动获取的 Connection".into()),
+                solution: "使用 try-with-resources 确保连接关闭，并开启 leakDetectionThreshold=5000".into(),
+                anti_pattern: Some("盲目调大 maximumPoolSize 掩盖连接泄漏".into()),
+                applicability: vec!["后端订单服务".into()],
+                repo_id: Some("github.com/acme/order-service".into()),
+                error_codes: vec!["SQLTransientConnectionException".into()],
+                tech_stack: vec!["spring-boot@3".into()],
+                trust: Some(memoria_core::TrustLevel::Observed),
+                ..Default::default()
+            },
+            MemoryDraft {
+                pool: Some(Pool::L1Personal),
+                memory_type: Some(MemoryType::Troubleshooting),
+                title: "Rust E0382 借用冲突快速修复".into(),
+                problem: "borrow of moved value 编译报错 E0382".into(),
+                root_cause: Some("String/Vec 所有权被提前 move 进结构体或闭包".into()),
+                solution: "优先改为借用引用 &str/&[T]，跨异步任务或多次构造时显式 .clone()".into(),
+                error_codes: vec!["E0382".into()],
+                tech_stack: vec!["rust".into()],
+                trust: Some(memoria_core::TrustLevel::Observed),
+                ..Default::default()
+            },
+            MemoryDraft {
+                pool: Some(Pool::L1Repo),
+                memory_type: Some(MemoryType::Constraint),
+                title: "数据库迁移禁止直接 DROP COLUMN".into(),
+                problem: "灰度发布期间直接删列导致旧版本实例 SQL 报错".into(),
+                solution: "先发版停止读写该列，待全部旧实例下线后再于下一窗口执行 DROP COLUMN".into(),
+                repo_id: Some("github.com/acme/order-service".into()),
+                path_globs: vec!["migrations/**".into()],
+                tech_stack: vec!["postgres".into()],
+                trust: Some(memoria_core::TrustLevel::Verified),
+                ..Default::default()
+            },
+        ];
+        let c_hash = contributor_hash(&st2.user_id, "local");
+        let mut out = Vec::new();
+        for d in drafts {
+            if let Ok(mut unit) = d.into_unit(&st2.user_id) {
+                if st2.store.find_by_content_hash(&st2.user_id, &unit.content_hash)?.is_none() {
+                    let ev = EvidenceRecord {
+                        id: new_id(),
+                        memory_id: unit.id.clone(),
+                        organization_id: None,
+                        team_id: None,
+                        repo_id: unit.scope.repo_id.clone(),
+                        contributor_hash: c_hash.clone(),
+                        task_id: "demo-seed".into(),
+                        source_type: EvidenceSource::Ci,
+                        source_id: "ci-demo-pass".into(),
+                        source_version: None,
+                        independence_key: independence_key(&c_hash, "demo-seed", EvidenceSource::Ci, "ci-demo-pass"),
+                        verification_status: VerificationStatus::Pass,
+                        summary: Some("示例工程 CI 验证通过".into()),
+                        verified_at: Some(Utc::now()),
+                        created_at: Utc::now(),
+                    };
+                    unit.evidence_refs.push(ev.id.clone());
+                    st2.store.upsert_memory(&unit)?;
+                    st2.store.add_evidence(&ev)?;
+                    maybe_index_vector(&st2, &unit);
+                    out.push(unit);
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "created": created.len(), "memories": created })))
 }
 
 async fn retrieve_memories(

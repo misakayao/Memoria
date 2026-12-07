@@ -50,6 +50,8 @@ enum Cmd {
     },
     /// 查看 Daemon 状态与 Dashboard 统计
     Status,
+    /// 一键体检：检查 Daemon、Embedding 推理、各 CLI Hooks 与本机 Ollama 状态
+    Doctor,
     /// 新增一条个人或仓库记忆
     Add {
         #[arg(long, default_value = "l1-personal")]
@@ -247,9 +249,13 @@ fn run(cli: Cli) -> Result<()> {
         return run_init(cli.data_dir, global, project, all, tools, skip_ollama);
     }
 
+    if let Cmd::Doctor = cli.cmd {
+        return run_doctor(cli.data_dir);
+    }
+
     let info = load_daemon_info(cli.data_dir)?;
     match cli.cmd {
-        Cmd::Init { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Doctor => unreachable!(),
         Cmd::Status => {
             let d = api_get(&info, "/dashboard")?;
             println!("{} ({}) · {}", brand::PRODUCT_NAME_ZH, brand::PRODUCT_NAME_EN, brand::SLOGAN_ZH);
@@ -989,6 +995,72 @@ fn walk_jsonl(dir: &std::path::Path, max_files: usize) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn run_doctor(data_dir: Option<PathBuf>) -> Result<()> {
+    println!("=== {} ({}) 本地健康体检 (Doctor) ===", brand::PRODUCT_NAME_ZH, brand::PRODUCT_NAME_EN);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = dirs::home_dir().unwrap_or_else(|| cwd.clone());
+
+    // 1. Daemon
+    match load_daemon_info(data_dir) {
+        Ok(info) => match api_get(&info, "/dashboard") {
+            Ok(d) => {
+                println!("  [✓] Local Daemon 在线: {} (用户: {})", info.url, info.user_id);
+                let s = &d["stats"];
+                println!(
+                    "  [✓] 本地 SQLite 正常: L1-Personal={} / L1-Repo={} / 向量={}",
+                    s["l1PersonalCount"], s["l1RepoCount"], s["vectorCount"]
+                );
+                // 2. Embedding test
+                match api_post(&info, "/embedding/test", &json!({})) {
+                    Ok(r) if r["ok"].as_bool() == Some(true) => {
+                        println!(
+                            "  [✓] Embedding 推理正常: {} (dim={}, {:.2}ms)",
+                            r["namespace"].as_str().unwrap_or("-"),
+                            r["dimension"],
+                            r["latencyMs"].as_f64().unwrap_or(0.0)
+                        );
+                    }
+                    Ok(r) => {
+                        println!("  [!] Embedding 不可用（已自动回退 BM25）: {}", r["error"].as_str().unwrap_or("-"));
+                    }
+                    Err(e) => println!("  [!] Embedding 测试失败: {e}"),
+                }
+            }
+            Err(e) => println!("  [✕] Local Daemon 无响应 ({}): {e}", info.url),
+        },
+        Err(_) => println!("  [✕] 未找到 daemon.json，请先启动 `memoria-daemon`"),
+    }
+
+    // 3. CLI Hooks
+    let check_hook = |name: &str, path: PathBuf, marker: &str| {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if raw.contains(marker) {
+                println!("  [✓] {name} Hooks 已挂载 ({})", path.display());
+                return;
+            }
+        }
+        println!("  [ ] {name} 未挂载（可运行 `memoria init` 一键配置）");
+    };
+    check_hook("Claude Code (项目)", cwd.join(".claude").join("settings.json"), "hook claude-code");
+    check_hook("Claude Code (全局)", home.join(".claude").join("settings.json"), "hook claude-code");
+    check_hook("CodeAgentCLI (~/.cac)", home.join(".cac").join("settings.json"), "hook codeagent");
+    check_hook("Gemini CLI", cwd.join(".gemini").join("settings.json"), "hook gemini-cli");
+
+    // 4. Local Ollama / ONNX
+    if let Some(m) = detect_local_ollama_embed_model() {
+        println!("  [✓] 本机 Ollama 在线，可用向量模型: {m}");
+    } else {
+        println!("  [-] 未检测到本机 Ollama 向量模型（可选）");
+    }
+    let onnx = cwd.join("models").join("bge-small-zh-v1.5").join("model.onnx");
+    if onnx.is_file() {
+        println!("  [✓] 离线 ONNX 模型已就绪: {}", onnx.display());
+    } else {
+        println!("  [-] 未检测到离线 ONNX 模型（可运行 scripts/fetch-local-model.ps1）");
+    }
+    Ok(())
 }
 
 fn detect_local_ollama_embed_model() -> Option<String> {

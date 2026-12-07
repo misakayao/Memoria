@@ -31,6 +31,21 @@ export default function App() {
   const [retroRepo, setRetroRepo] = useState('');
   const [retroName, setRetroName] = useState('');
   const [retroResult, setRetroResult] = useState<any>(null);
+  const [scanResult, setScanResult] = useState<any>(null);
+
+  // Memory detail / edit / evidence / skill drawer
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [detailData, setDetailData] = useState<any>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editProblem, setEditProblem] = useState('');
+  const [editRootCause, setEditRootCause] = useState('');
+  const [editSolution, setEditSolution] = useState('');
+  const [editAnti, setEditAnti] = useState('');
+  const [evType, setEvType] = useState('CI');
+  const [evSourceId, setEvSourceId] = useState('');
+  const [evSummary, setEvSummary] = useState('');
+  const [skillPreview, setSkillPreview] = useState<any>(null);
+  const [toast, setToast] = useState<string | null>(null);
 
   // Retrieval Lab
   const [labQuery, setLabQuery] = useState('');
@@ -247,6 +262,111 @@ export default function App() {
     await loadMemories();
   };
 
+  const openDetail = async (id: string) => {
+    if (expandedId === id) {
+      setExpandedId(null);
+      setDetailData(null);
+      return;
+    }
+    try {
+      const d = await api<any>(`/memories/${id}`);
+      setExpandedId(id);
+      setDetailData(d);
+      setEditTitle(d.memory.title || '');
+      setEditProblem(d.memory.problem || '');
+      setEditRootCause(d.memory.rootCause || '');
+      setEditSolution(d.memory.solution || '');
+      setEditAnti(d.memory.antiPattern || '');
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const saveEdit = async (id: string) => {
+    try {
+      setError(null);
+      await api(`/memories/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          title: editTitle,
+          problem: editProblem,
+          rootCause: editRootCause,
+          solution: editSolution,
+          antiPattern: editAnti,
+        }),
+      });
+      setToast('已保存修改，版本号递增并重新计算向量！');
+      const d = await api<any>(`/memories/${id}`);
+      setDetailData(d);
+      await loadMemories();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const submitEvidence = async (id: string) => {
+    if (!evSourceId.trim()) return;
+    try {
+      setError(null);
+      await api(`/memories/${id}/evidence`, {
+        method: 'POST',
+        body: JSON.stringify({
+          sourceType: evType,
+          sourceId: evSourceId.trim(),
+          summary: evSummary.trim() || null,
+          verificationStatus: 'PASS',
+        }),
+      });
+      setEvSourceId('');
+      setEvSummary('');
+      setToast('工程证据已添加！');
+      const d = await api<any>(`/memories/${id}`);
+      setDetailData(d);
+      await loadMemories();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const generateSkill = async (id: string) => {
+    try {
+      setError(null);
+      const sk = await api<any>(`/memories/${id}/synthesize-skill`, { method: 'POST' });
+      setSkillPreview(sk);
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const seedDemo = async () => {
+    try {
+      setError(null);
+      const r = await api<any>('/demo/seed', { method: 'POST' });
+      setToast(`已写入 ${r.created} 条示例工程记忆（含 CI 证据），现在可以去「我的记忆」或「检索实验室」体验！`);
+      await loadDashboard();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const scanLocalSessions = async (commit: boolean) => {
+    try {
+      setError(null);
+      const r = await api<any>('/sessions/scan-local', {
+        method: 'POST',
+        body: JSON.stringify({ source: 'all', repoId: retroRepo || null, commit }),
+      });
+      setScanResult(r);
+      if (commit) {
+        setToast(`已扫描 ${r.scannedFiles} 个本地会话，新入库 ${r.createdCount} 条记忆！`);
+        await loadSessions();
+        await loadMemories();
+      }
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
   const handleExplain = async () => {
     try {
       setError(null);
@@ -335,6 +455,12 @@ export default function App() {
           </div>
         )}
         {error && <div className="banner">{error}</div>}
+        {toast && (
+          <div className="card" style={{ borderColor: 'var(--green)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>✓ {toast}</span>
+            <button className="secondary" onClick={() => setToast(null)}>关闭</button>
+          </div>
+        )}
 
         {tab === 'dashboard' && dashboard && (
           <section>
@@ -368,6 +494,20 @@ export default function App() {
               <div className="card"><div className="muted">本地 L0 事件</div><div className="kpi">{dashboard.stats.l0EventsCount}</div></div>
               <div className="card"><div className="muted">向量索引数</div><div className="kpi">{dashboard.stats.vectorCount}</div></div>
               <div className="card"><div className="muted">数据库占用</div><div className="kpi">{(dashboard.stats.dbSizeBytes / 1024).toFixed(1)} KB</div></div>
+            </div>
+            <div className="card" style={{ marginTop: 14 }}>
+              <div className="row spread">
+                <div>
+                  <strong>快速开始与快捷接入</strong>
+                  <div className="muted" style={{ marginTop: 4 }}>
+                    多 CLI 一键接入（TUI 多选）：<code>memoria init</code> · 本地体检：<code>memoria doctor</code> · 透明代理：<code>http://127.0.0.1:3721/proxy/v1</code>
+                  </div>
+                </div>
+                <div className="row">
+                  <button className="primary" onClick={seedDemo}>一键写入 3 条示例记忆</button>
+                  <button className="secondary" onClick={() => setTab('sessions')}>扫描历史会话</button>
+                </div>
+              </div>
             </div>
           </section>
         )}
@@ -419,15 +559,77 @@ export default function App() {
                     <button className="secondary" onClick={() => handleFeedback(m.id, true)}>👍 {m.positiveFeedback || 0}</button>
                     <button className="secondary" onClick={() => handleFeedback(m.id, false)}>👎 {m.negativeFeedback || 0}</button>
                     {m.state === 'QUARANTINED' && <button className="primary" onClick={() => handleRestore(m.id)}>恢复激活</button>}
+                    <button className="secondary" onClick={() => openDetail(m.id)}>{expandedId === m.id ? '收起' : '详情/编辑'}</button>
+                    <button className="secondary" onClick={() => generateSkill(m.id)}>生成 Skill</button>
                     <button className="secondary" onClick={() => { setPromId(m.id); setPromTarget(m.pool === 'L1-Personal' ? 'L2-Team' : 'L2-Repo'); setTab('promote'); }}>晋升</button>
                     <button className="danger" onClick={() => handleDelete(m.id)}>删除</button>
                   </div>
                 </div>
-                <div className="muted">ID: {m.id} · v{m.version} · 命中 {m.hitCount}</div>
+                <div className="muted">ID: {m.id} · v{m.version} · 命中 {m.hitCount} · {m.scope.repoId || '跨仓'}</div>
                 {m.problem && <p><b>问题：</b>{m.problem}</p>}
                 {m.solution && <p><b>解法：</b>{m.solution}</p>}
+
+                {expandedId === m.id && detailData && (
+                  <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                    <div className="form-box">
+                      <div className="muted">在线编辑（保存后自动递增版本并重算向量）</div>
+                      <input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} placeholder="标题" />
+                      <textarea value={editProblem} onChange={(e) => setEditProblem(e.target.value)} placeholder="问题描述" />
+                      <input value={editRootCause} onChange={(e) => setEditRootCause(e.target.value)} placeholder="根因（可选）" />
+                      <textarea value={editSolution} onChange={(e) => setEditSolution(e.target.value)} placeholder="解决方案" />
+                      <input value={editAnti} onChange={(e) => setEditAnti(e.target.value)} placeholder="反模式 / 避坑提醒（可选）" />
+                      <button className="primary" onClick={() => saveEdit(m.id)}>保存修改</button>
+                    </div>
+
+                    <div style={{ marginTop: 14 }}>
+                      <div className="muted" style={{ marginBottom: 6 }}>补充工程验证证据（CI / PR / Review / DTS / ADR）</div>
+                      <div className="row">
+                        <select value={evType} onChange={(e) => setEvType(e.target.value)} style={{ width: 120 }}>
+                          <option value="CI">CI</option>
+                          <option value="PR">PR</option>
+                          <option value="REVIEW">REVIEW</option>
+                          <option value="DTS">DTS</option>
+                          <option value="ADR">ADR</option>
+                        </select>
+                        <input value={evSourceId} onChange={(e) => setEvSourceId(e.target.value)} placeholder="来源编号（如 PR-128 / CI-9901）" style={{ width: 220 }} />
+                        <input value={evSummary} onChange={(e) => setEvSummary(e.target.value)} placeholder="验证说明（可选）" style={{ flex: 1 }} />
+                        <button className="secondary" onClick={() => submitEvidence(m.id)}>添加证据</button>
+                      </div>
+                    </div>
+
+                    <div className="form-grid" style={{ marginTop: 14 }}>
+                      <div>
+                        <div className="muted">证据记录 ({detailData.evidence?.length || 0})</div>
+                        <pre>{JSON.stringify(detailData.evidence || [], null, 2)}</pre>
+                      </div>
+                      <div>
+                        <div className="muted">版本历史 ({detailData.versions?.length || 0})</div>
+                        <pre>{JSON.stringify((detailData.versions || []).map((v: any) => ({ version: v.version, changedAt: v.changedAt, title: v.body?.title })), null, 2)}</pre>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             ))}
+            {skillPreview && (
+              <div className="card" style={{ borderColor: 'var(--orange)' }}>
+                <div className="row spread">
+                  <strong>已合成可执行 Skill：{skillPreview.slug}</strong>
+                  <div className="row">
+                    <button className="secondary" onClick={() => { navigator.clipboard.writeText(skillPreview.markdown); setToast('已复制 SKILL.md 到剪贴板！'); }}>复制 SKILL.md</button>
+                    <button className="primary" onClick={() => {
+                      const blob = new Blob([skillPreview.markdown], { type: 'text/markdown' });
+                      const a = document.createElement('a');
+                      a.href = URL.createObjectURL(blob);
+                      a.download = 'SKILL.md';
+                      a.click();
+                    }}>下载 SKILL.md</button>
+                    <button className="secondary" onClick={() => setSkillPreview(null)}>关闭</button>
+                  </div>
+                </div>
+                <pre style={{ marginTop: 10 }}>{skillPreview.markdown}</pre>
+              </div>
+            )}
           </section>
         )}
 
@@ -449,8 +651,17 @@ export default function App() {
               <div className="row">
                 <button className="secondary" onClick={() => runRetroImport(false)}>预览提炼结果</button>
                 <button className="primary" onClick={() => runRetroImport(true)}>一键提炼并入库 L1</button>
+                <button className="secondary" onClick={() => scanLocalSessions(false)}>扫描本机 Claude / CodeAgent 历史（预览）</button>
+                <button className="secondary" onClick={() => scanLocalSessions(true)}>扫描并全部入库</button>
               </div>
             </div>
+
+            {scanResult && (
+              <div className="card">
+                <h3>本机历史会话扫描结果（扫描 {scanResult.scannedFiles} 个文件 · 候选 {scanResult.proposalCount} 条 · 入库 {scanResult.createdCount} 条）</h3>
+                <pre>{JSON.stringify(scanResult.proposals, null, 2)}</pre>
+              </div>
+            )}
 
             {retroResult && (
               <div className="card">
