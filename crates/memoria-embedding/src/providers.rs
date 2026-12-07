@@ -155,7 +155,12 @@ impl Reranker for HttpReranker {
     }
 }
 
-/// 可选本地 ONNX FastEmbed Provider（编译开启 `--features fastembed` 时可用）。
+/// 检查离线 ONNX 模型目录是否已就绪（包含 model.onnx 与 tokenizer.json）。
+pub fn onnx_dir_ready(dir: &std::path::Path) -> bool {
+    dir.join("model.onnx").is_file() && dir.join("tokenizer.json").is_file()
+}
+
+/// 可选本地 ONNX FastEmbed Provider（编译开启 `--features fastembed` 时可用，支持离线目录加载）。
 #[cfg(feature = "fastembed")]
 pub struct FastEmbedLocalProvider {
     model: std::sync::Mutex<fastembed::TextEmbedding>,
@@ -164,6 +169,46 @@ pub struct FastEmbedLocalProvider {
 
 #[cfg(feature = "fastembed")]
 impl FastEmbedLocalProvider {
+    /// 从预装的本地目录完全离线加载 ONNX 小模型（绝不联网下载）。
+    pub fn from_local_dir(dir: &std::path::Path, model_name: &str, dim: usize) -> Result<Self, EmbeddingError> {
+        let onnx_file = std::fs::read(dir.join("model.onnx"))
+            .map_err(|e| EmbeddingError::Unavailable(format!("missing model.onnx in {}: {e}", dir.display())))?;
+        let tokenizer_file = std::fs::read(dir.join("tokenizer.json"))
+            .map_err(|e| EmbeddingError::Unavailable(format!("missing tokenizer.json in {}: {e}", dir.display())))?;
+        let config_file = std::fs::read(dir.join("config.json")).unwrap_or_default();
+        let special_tokens_map_file = std::fs::read(dir.join("special_tokens_map.json")).unwrap_or_default();
+        let tokenizer_config_file = std::fs::read(dir.join("tokenizer_config.json")).unwrap_or_default();
+
+        let user_model = fastembed::UserDefinedEmbeddingModel::new(
+            onnx_file,
+            fastembed::TokenizerFiles {
+                tokenizer_file,
+                config_file,
+                special_tokens_map_file,
+                tokenizer_config_file,
+            },
+        );
+        let model = fastembed::TextEmbedding::try_new_from_user_defined(
+            user_model,
+            fastembed::InitOptionsUserDefined::new(),
+        )
+        .map_err(|e| EmbeddingError::Unavailable(format!("onnx init failed: {e}")))?;
+
+        Ok(Self {
+            model: std::sync::Mutex::new(model),
+            info: ModelInfo {
+                model_id: format!("onnx:{model_name}"),
+                model_version: "local".into(),
+                model_artifact_hash: "offline-onnx".into(),
+                dimension: dim,
+                tokenizer_version: "hf-tokenizer".into(),
+                normalization: "l2".into(),
+                distance_metric: "cosine".into(),
+                preprocessing_version: "1".into(),
+            },
+        })
+    }
+
     pub fn bge_small_zh() -> Result<Self, EmbeddingError> {
         let opts = fastembed::InitOptions::new(fastembed::EmbeddingModel::BGESmallZHV15)
             .with_show_download_progress(false);

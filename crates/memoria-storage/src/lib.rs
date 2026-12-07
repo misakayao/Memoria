@@ -853,6 +853,23 @@ impl LocalStore {
             },
         )
     }
+
+    pub fn get_meta(&self, key: &str) -> StorageResult<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT value FROM sync_metadata WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> StorageResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO sync_metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
 }
 
 impl MemoryCorpus for LocalStore {

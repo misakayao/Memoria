@@ -9,7 +9,7 @@
 
 pub mod providers;
 
-pub use providers::{HttpReranker, OpenAiCompatibleEmbedder, OpenAiEmbedConfig, Reranker};
+pub use providers::{onnx_dir_ready, HttpReranker, OpenAiCompatibleEmbedder, OpenAiEmbedConfig, Reranker};
 #[cfg(feature = "fastembed")]
 pub use providers::FastEmbedLocalProvider;
 
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use memoria_core::text::tokenize_for_index;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -160,12 +160,80 @@ pub enum RunMode {
     Enhanced,
 }
 
+/// 可持久化、可在管理页面热切换的 Embedding 配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddingConfig {
+    /// `"builtin"`（零依赖哈希）| `"local-http"`（本机 Ollama/llama.cpp/vLLM）| `"onnx"`（预装离线 ONNX 小模型）
+    #[serde(default = "default_provider")]
+    pub provider: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// `local-http` 时的服务地址，例如 `http://127.0.0.1:11434/v1`
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// 模型名，例如 `bge-small-zh-v1.5` / `bge-m3` / `nomic-embed-text`
+    #[serde(default)]
+    pub model: Option<String>,
+    /// `onnx` 时的本地预装模型目录，例如 `./models/bge-small-zh-v1.5`
+    #[serde(default)]
+    pub model_dir: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_dim")]
+    pub dimension: usize,
+    #[serde(default = "default_idle")]
+    pub idle_unload_secs: u64,
+}
+
+fn default_provider() -> String {
+    "builtin".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_dim() -> usize {
+    256
+}
+fn default_idle() -> u64 {
+    600
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            provider: "builtin".into(),
+            enabled: true,
+            base_url: None,
+            model: None,
+            model_dir: None,
+            api_key: None,
+            dimension: 256,
+            idle_unload_secs: 600,
+        }
+    }
+}
+
+impl EmbeddingConfig {
+    /// 返回脱敏后的配置（供管理页面回显，不回传明文 api_key）。
+    pub fn redacted(&self) -> Self {
+        let mut c = self.clone();
+        if c.api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false) {
+            c.api_key = Some("********".into());
+        }
+        c
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerStatus {
     pub mode: RunMode,
     pub enabled: bool,
     pub loaded: bool,
+    pub onnx_compiled: bool,
+    pub model_dir_ready: bool,
+    pub config: EmbeddingConfig,
     pub model: Option<ModelInfo>,
     pub namespace: Option<String>,
     pub total_calls: u64,
@@ -181,6 +249,9 @@ pub struct WorkerStatus {
 type Factory = Box<dyn Fn() -> Result<Arc<dyn EmbeddingProvider>, EmbeddingError> + Send + Sync>;
 
 struct WorkerState {
+    config: EmbeddingConfig,
+    info: ModelInfo,
+    factory: Factory,
     provider: Option<Arc<dyn EmbeddingProvider>>,
     last_used: Option<Instant>,
     last_used_at: Option<DateTime<Utc>>,
@@ -188,24 +259,102 @@ struct WorkerState {
     total_texts: u64,
     last_latency_ms: Option<f64>,
     last_error: Option<String>,
-    enabled: bool,
-}
-
-/// 懒加载、单并发的 Embedding Worker。调用方应在阻塞线程池中使用。
-pub struct EmbeddingWorker {
-    factory: Factory,
-    info: ModelInfo,
-    state: Mutex<WorkerState>,
     idle_unload: Duration,
 }
 
+fn build_factory(cfg: &EmbeddingConfig) -> (ModelInfo, Factory) {
+    match cfg.provider.to_ascii_lowercase().as_str() {
+        "local-http" | "openai" | "ollama" => {
+            let ocfg = OpenAiEmbedConfig {
+                base_url: cfg
+                    .base_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()),
+                model: cfg
+                    .model
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "bge-m3".into()),
+                api_key: cfg.api_key.clone(),
+                dimension: cfg.dimension.max(64),
+                timeout_secs: 15,
+            };
+            let info = OpenAiCompatibleEmbedder::new(ocfg.clone()).info().clone();
+            let f: Factory = Box::new(move || {
+                Ok(Arc::new(OpenAiCompatibleEmbedder::new(ocfg.clone())) as Arc<dyn EmbeddingProvider>)
+            });
+            (info, f)
+        }
+        "onnx" | "fastembed" => {
+            let model_name = cfg
+                .model
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "bge-small-zh-v1.5".into());
+            let dim = if cfg.dimension == 256 { 512 } else { cfg.dimension.max(64) };
+            let dir = cfg
+                .model_dir
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "./models/bge-small-zh-v1.5".into());
+            let info = ModelInfo {
+                model_id: format!("onnx:{model_name}"),
+                model_version: "local".into(),
+                model_artifact_hash: "offline-onnx".into(),
+                dimension: dim,
+                tokenizer_version: "hf-tokenizer".into(),
+                normalization: "l2".into(),
+                distance_metric: "cosine".into(),
+                preprocessing_version: "1".into(),
+            };
+            #[cfg(feature = "fastembed")]
+            let f: Factory = Box::new(move || {
+                let p = std::path::Path::new(&dir);
+                if onnx_dir_ready(p) {
+                    Ok(Arc::new(FastEmbedLocalProvider::from_local_dir(p, &model_name, dim)?)
+                        as Arc<dyn EmbeddingProvider>)
+                } else {
+                    Err(EmbeddingError::Unavailable(format!(
+                        "离线模型目录 {} 未就绪（缺少 model.onnx 或 tokenizer.json），请先运行 scripts/fetch-local-model.ps1",
+                        p.display()
+                    )))
+                }
+            });
+            #[cfg(not(feature = "fastembed"))]
+            let f: Factory = Box::new(move || {
+                let _ = (&dir, &model_name, dim);
+                Err(EmbeddingError::Unavailable(
+                    "当前二进制未开启 fastembed 特性。请使用 `cargo build --features memoria-embedding/fastembed` 编译，或在页面切换到本机 Ollama (local-http) / 内置向量 (builtin)。".into(),
+                ))
+            });
+            (info, f)
+        }
+        _ => {
+            let dim = cfg.dimension.clamp(64, 1024);
+            let info = HashingEmbedder::new(dim).info().clone();
+            let f: Factory = Box::new(move || {
+                Ok(Arc::new(HashingEmbedder::new(dim)) as Arc<dyn EmbeddingProvider>)
+            });
+            (info, f)
+        }
+    }
+}
+
+/// 懒加载、单并发、支持热切换的 Embedding Worker。
+pub struct EmbeddingWorker {
+    state: Mutex<WorkerState>,
+}
+
 impl EmbeddingWorker {
-    pub fn new(info: ModelInfo, factory: Factory, enabled: bool, idle_unload: Duration) -> Self {
+    pub fn from_config(cfg: EmbeddingConfig) -> Self {
+        let idle = Duration::from_secs(cfg.idle_unload_secs.max(30));
+        let (info, factory) = build_factory(&cfg);
         Self {
-            factory,
-            info,
-            idle_unload,
             state: Mutex::new(WorkerState {
+                config: cfg,
+                info,
+                factory,
                 provider: None,
                 last_used: None,
                 last_used_at: None,
@@ -213,47 +362,62 @@ impl EmbeddingWorker {
                 total_texts: 0,
                 last_latency_ms: None,
                 last_error: None,
-                enabled,
+                idle_unload: idle,
             }),
         }
     }
 
     /// 默认：内置 Hashing Embedder（256 维）。
     pub fn builtin(enabled: bool) -> Self {
-        let info = HashingEmbedder::new(256).info().clone();
-        Self::new(
-            info,
-            Box::new(|| Ok(Arc::new(HashingEmbedder::new(256)) as Arc<dyn EmbeddingProvider>)),
+        Self::from_config(EmbeddingConfig {
             enabled,
-            Duration::from_secs(600),
-        )
+            ..Default::default()
+        })
     }
 
-    /// 使用 OpenAI 兼容远程 Embedding 服务（Ollama / vLLM / OpenAI / BGE HTTP）。
+    /// 使用 OpenAI 兼容远程/本机 Embedding 服务（Ollama / llama.cpp / vLLM / OpenAI）。
     pub fn openai_compatible(cfg: OpenAiEmbedConfig, enabled: bool) -> Self {
-        let probe = OpenAiCompatibleEmbedder::new(cfg.clone());
-        let info = probe.info().clone();
-        Self::new(
-            info,
-            Box::new(move || {
-                Ok(Arc::new(OpenAiCompatibleEmbedder::new(cfg.clone())) as Arc<dyn EmbeddingProvider>)
-            }),
+        Self::from_config(EmbeddingConfig {
+            provider: "local-http".into(),
             enabled,
-            Duration::from_secs(600),
-        )
+            base_url: Some(cfg.base_url),
+            model: Some(cfg.model),
+            model_dir: None,
+            api_key: cfg.api_key,
+            dimension: cfg.dimension,
+            idle_unload_secs: 600,
+        })
     }
 
-    pub fn info(&self) -> &ModelInfo {
-        &self.info
+    /// 运行时热切换配置（管理页面保存后立即生效，无需重启 Daemon）。
+    pub fn reconfigure(&self, mut cfg: EmbeddingConfig) -> WorkerStatus {
+        let mut s = self.state.lock().expect("worker state");
+        // 若前端回传脱敏占位符，保留原有密钥
+        if cfg.api_key.as_deref() == Some("********") {
+            cfg.api_key = s.config.api_key.clone();
+        }
+        let (info, factory) = build_factory(&cfg);
+        s.idle_unload = Duration::from_secs(cfg.idle_unload_secs.max(30));
+        s.config = cfg;
+        s.info = info;
+        s.factory = factory;
+        s.provider = None;
+        s.last_error = None;
+        drop(s);
+        self.status()
+    }
+
+    pub fn info(&self) -> ModelInfo {
+        self.state.lock().expect("worker state").info.clone()
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.state.lock().map(|s| s.enabled).unwrap_or(false)
+        self.state.lock().map(|s| s.config.enabled).unwrap_or(false)
     }
 
     pub fn set_enabled(&self, enabled: bool) {
         if let Ok(mut s) = self.state.lock() {
-            s.enabled = enabled;
+            s.config.enabled = enabled;
             if !enabled {
                 s.provider = None;
             }
@@ -262,17 +426,19 @@ impl EmbeddingWorker {
 
     /// 生成向量；禁用或失败时返回错误，调用方回退 BM25。
     pub fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
-        // 持锁执行：默认并发推理任务为 1
         let mut s = self
             .state
             .lock()
             .map_err(|_| EmbeddingError::Unavailable("worker poisoned".into()))?;
-        if !s.enabled {
+        if !s.config.enabled {
             return Err(EmbeddingError::Unavailable("embedding disabled (lite mode)".into()));
         }
         if s.provider.is_none() {
-            match (self.factory)() {
-                Ok(p) => s.provider = Some(p),
+            match (s.factory)() {
+                Ok(p) => {
+                    s.provider = Some(p);
+                    s.last_error = None;
+                }
                 Err(e) => {
                     s.last_error = Some(e.to_string());
                     return Err(e);
@@ -289,6 +455,8 @@ impl EmbeddingWorker {
         s.total_texts += texts.len() as u64;
         if let Err(e) = &out {
             s.last_error = Some(e.to_string());
+        } else {
+            s.last_error = None;
         }
         out
     }
@@ -303,7 +471,7 @@ impl EmbeddingWorker {
     pub fn maybe_unload(&self) -> bool {
         if let Ok(mut s) = self.state.lock() {
             if let (Some(_), Some(last)) = (&s.provider, s.last_used) {
-                if last.elapsed() >= self.idle_unload {
+                if last.elapsed() >= s.idle_unload {
                     s.provider = None;
                     return true;
                 }
@@ -314,17 +482,26 @@ impl EmbeddingWorker {
 
     pub fn status(&self) -> WorkerStatus {
         let s = self.state.lock().expect("worker state");
+        let dir_ready = s
+            .config
+            .model_dir
+            .as_deref()
+            .map(|d| onnx_dir_ready(std::path::Path::new(d)))
+            .unwrap_or_else(|| onnx_dir_ready(std::path::Path::new("./models/bge-small-zh-v1.5")));
         WorkerStatus {
-            mode: if s.enabled { RunMode::Standard } else { RunMode::Lite },
-            enabled: s.enabled,
+            mode: if s.config.enabled { RunMode::Standard } else { RunMode::Lite },
+            enabled: s.config.enabled,
             loaded: s.provider.is_some(),
-            model: Some(self.info.clone()),
-            namespace: Some(self.info.namespace()),
+            onnx_compiled: cfg!(feature = "fastembed"),
+            model_dir_ready: dir_ready,
+            config: s.config.redacted(),
+            model: Some(s.info.clone()),
+            namespace: Some(s.info.namespace()),
             total_calls: s.total_calls,
             total_texts: s.total_texts,
             last_latency_ms: s.last_latency_ms,
             last_used_at: s.last_used_at,
-            idle_unload_secs: self.idle_unload.as_secs(),
+            idle_unload_secs: s.idle_unload.as_secs(),
             max_threads: 1,
             max_concurrency: 1,
             last_error: s.last_error.clone(),

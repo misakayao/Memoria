@@ -40,6 +40,15 @@ export default function App() {
 
   // Embedding
   const [embStatus, setEmbStatus] = useState<any>(null);
+  const [embProvider, setEmbProvider] = useState('builtin');
+  const [embEnabled, setEmbEnabled] = useState(true);
+  const [embBaseUrl, setEmbBaseUrl] = useState('http://127.0.0.1:11434/v1');
+  const [embModel, setEmbModel] = useState('bge-small-zh-v1.5');
+  const [embModelDir, setEmbModelDir] = useState('./models/bge-small-zh-v1.5');
+  const [embDim, setEmbDim] = useState(256);
+  const [embIdle, setEmbIdle] = useState(600);
+  const [embTestResult, setEmbTestResult] = useState<any>(null);
+  const [embMsg, setEmbMsg] = useState<string | null>(null);
 
   const loadDashboard = async () => {
     try {
@@ -71,7 +80,51 @@ export default function App() {
 
   const loadEmbedding = async () => {
     try {
-      setEmbStatus(await api<any>('/embedding/status'));
+      const s = await api<any>('/embedding/status');
+      setEmbStatus(s);
+      const cfg = s?.worker?.config;
+      if (cfg) {
+        setEmbProvider(cfg.provider || 'builtin');
+        setEmbEnabled(cfg.enabled !== false);
+        if (cfg.baseUrl) setEmbBaseUrl(cfg.baseUrl);
+        if (cfg.model) setEmbModel(cfg.model);
+        if (cfg.modelDir) setEmbModelDir(cfg.modelDir);
+        if (cfg.dimension) setEmbDim(cfg.dimension);
+        if (cfg.idleUnloadSecs) setEmbIdle(cfg.idleUnloadSecs);
+      }
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const saveEmbeddingConfig = async () => {
+    try {
+      setError(null);
+      setEmbMsg(null);
+      await api('/embedding/config', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          provider: embProvider,
+          enabled: embEnabled,
+          baseUrl: embProvider === 'local-http' ? embBaseUrl : null,
+          model: embProvider === 'builtin' ? null : embModel,
+          modelDir: embProvider === 'onnx' ? embModelDir : null,
+          dimension: Number(embDim) || 256,
+          idleUnloadSecs: Number(embIdle) || 600,
+        }),
+      });
+      setEmbMsg('配置已保存并热生效（已持久化到本地 SQLite，切换模型后建议点击“重建向量索引”）。');
+      await loadEmbedding();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const testEmbedding = async () => {
+    try {
+      setError(null);
+      setEmbTestResult(await api('/embedding/test', { method: 'POST', body: JSON.stringify({}) }));
+      await loadEmbedding();
     } catch (e: any) {
       setError(e.message);
     }
@@ -345,12 +398,90 @@ export default function App() {
 
         {tab === 'embedding' && (
           <section>
-            <h2>Embedding 与索引管理</h2>
+            <h2>Embedding 与本地模型配置</h2>
+            <div className="card form-box">
+              <div className="form-grid">
+                <div>
+                  <div className="muted" style={{ marginBottom: 4 }}>模型运行方式（全本地离线支持）</div>
+                  <select
+                    value={embProvider}
+                    onChange={(e) => {
+                      const p = e.target.value;
+                      setEmbProvider(p);
+                      if (p === 'builtin') setEmbDim(256);
+                      if (p === 'onnx') { setEmbModel('bge-small-zh-v1.5'); setEmbDim(512); }
+                      if (p === 'local-http') { setEmbModel('bge-m3'); setEmbDim(1024); }
+                    }}
+                  >
+                    <option value="builtin">内置轻量哈希向量 (builtin · 零依赖即用)</option>
+                    <option value="onnx">预装本地 ONNX 小模型 (onnx · BGE-small-zh 离线)</option>
+                    <option value="local-http">本机 Ollama / llama.cpp / vLLM (local-http)</option>
+                  </select>
+                </div>
+                <div>
+                  <div className="muted" style={{ marginBottom: 4 }}>运行模式</div>
+                  <select value={embEnabled ? 'on' : 'off'} onChange={(e) => setEmbEnabled(e.target.value === 'on')}>
+                    <option value="on">标准模式（BM25 + Dense 向量混合）</option>
+                    <option value="off">轻量模式（仅 FTS5 BM25 + Exact，关闭模型）</option>
+                  </select>
+                </div>
+
+                {embProvider === 'local-http' && (
+                  <>
+                    <div>
+                      <div className="muted" style={{ marginBottom: 4 }}>本机服务地址（OpenAI 兼容 /v1）</div>
+                      <input value={embBaseUrl} onChange={(e) => setEmbBaseUrl(e.target.value)} placeholder="http://127.0.0.1:11434/v1" />
+                    </div>
+                    <div>
+                      <div className="muted" style={{ marginBottom: 4 }}>模型名称</div>
+                      <input value={embModel} onChange={(e) => setEmbModel(e.target.value)} placeholder="bge-m3 / nomic-embed-text" />
+                    </div>
+                  </>
+                )}
+
+                {embProvider === 'onnx' && (
+                  <>
+                    <div>
+                      <div className="muted" style={{ marginBottom: 4 }}>预装离线模型目录（含 model.onnx &amp; tokenizer.json）</div>
+                      <input value={embModelDir} onChange={(e) => setEmbModelDir(e.target.value)} placeholder="./models/bge-small-zh-v1.5" />
+                    </div>
+                    <div>
+                      <div className="muted" style={{ marginBottom: 4 }}>模型标识</div>
+                      <input value={embModel} onChange={(e) => setEmbModel(e.target.value)} placeholder="bge-small-zh-v1.5" />
+                    </div>
+                  </>
+                )}
+
+                <div>
+                  <div className="muted" style={{ marginBottom: 4 }}>向量维度</div>
+                  <input type="number" value={embDim} onChange={(e) => setEmbDim(Number(e.target.value))} />
+                </div>
+                <div>
+                  <div className="muted" style={{ marginBottom: 4 }}>空闲自动卸载（秒）</div>
+                  <input type="number" value={embIdle} onChange={(e) => setEmbIdle(Number(e.target.value))} />
+                </div>
+              </div>
+
+              <div className="row" style={{ marginTop: 6 }}>
+                <button className="primary" onClick={saveEmbeddingConfig}>保存并热生效</button>
+                <button className="secondary" onClick={testEmbedding}>测试推理延迟</button>
+                <button className="secondary" onClick={async () => {
+                  const r = await api<any>('/index/rebuild', { method: 'POST' });
+                  setEmbMsg(`向量索引重建完成，共索引 ${r.rebuilt} 条记忆。`);
+                  loadEmbedding();
+                }}>重建向量索引</button>
+              </div>
+              {embMsg && <div className="pill p-team" style={{ padding: '6px 12px', fontSize: 12 }}>{embMsg}</div>}
+              {embTestResult && (
+                <pre>{JSON.stringify(embTestResult, null, 2)}</pre>
+              )}
+            </div>
+
             <div className="card">
-              <div className="row" style={{ marginBottom: 12 }}>
-                <button className="secondary" onClick={async () => { await api('/embedding/config', { method: 'PATCH', body: JSON.stringify({ enabled: true }) }); loadEmbedding(); }}>标准模式</button>
-                <button className="secondary" onClick={async () => { await api('/embedding/config', { method: 'PATCH', body: JSON.stringify({ enabled: false }) }); loadEmbedding(); }}>轻量模式 (仅 BM25)</button>
-                <button className="primary" onClick={async () => { await api('/index/rebuild', { method: 'POST' }); loadEmbedding(); }}>重建索引</button>
+              <div className="muted" style={{ marginBottom: 8 }}>
+                实时运行状态 · 命名空间：{embStatus?.worker?.namespace || '-'} · 已索引向量：{embStatus?.indexedVectors ?? 0} ·
+                ONNX 特性：{embStatus?.worker?.onnxCompiled ? '已编译' : '未编译'} ·
+                离线模型目录：{embStatus?.worker?.modelDirReady ? '已就绪' : '未检测到'}
               </div>
               <pre>{JSON.stringify(embStatus, null, 2)}</pre>
             </div>

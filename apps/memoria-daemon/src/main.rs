@@ -30,7 +30,7 @@ use memoria_core::{
 };
 use memoria_distill::llm::{ActiveExtractor, LlmExtractor, LlmExtractorConfig};
 use memoria_distill::{DistillOp, MemoryExtractor, RuleExtractor};
-use memoria_embedding::{EmbeddingWorker, OpenAiEmbedConfig};
+use memoria_embedding::{EmbeddingConfig, EmbeddingWorker};
 use memoria_governance::{evaluate_promotion, PromotionPolicy, PromotionStage};
 use memoria_retrieval::{RetrievalContext, RetrievalEngine};
 use memoria_security::sanitize;
@@ -79,15 +79,21 @@ struct Args {
     /// 默认所属团队 ID
     #[arg(long, env = "MEMORIA_TEAM_ID")]
     team_id: Option<String>,
+    /// Embedding Provider：builtin（内置哈希）/ local-http（本机 Ollama/llama.cpp）/ onnx（预装离线小模型）
+    #[arg(long, env = "MEMORIA_EMBEDDING_PROVIDER")]
+    embedding_provider: Option<String>,
     /// 可选：OpenAI 兼容 Embedding 服务地址（如 Ollama http://127.0.0.1:11434/v1）
     #[arg(long, env = "MEMORIA_EMBEDDING_URL")]
     embedding_url: Option<String>,
-    #[arg(long, env = "MEMORIA_EMBEDDING_MODEL", default_value = "bge-m3")]
-    embedding_model: String,
+    #[arg(long, env = "MEMORIA_EMBEDDING_MODEL")]
+    embedding_model: Option<String>,
+    /// 离线 ONNX 预装模型目录（默认 ./models/bge-small-zh-v1.5）
+    #[arg(long, env = "MEMORIA_EMBEDDING_MODEL_DIR")]
+    embedding_model_dir: Option<String>,
     #[arg(long, env = "MEMORIA_EMBEDDING_API_KEY")]
     embedding_api_key: Option<String>,
-    #[arg(long, env = "MEMORIA_EMBEDDING_DIM", default_value_t = 1024)]
-    embedding_dim: usize,
+    #[arg(long, env = "MEMORIA_EMBEDDING_DIM")]
+    embedding_dim: Option<usize>,
     /// 可选：LLM 记忆提取器地址（OpenAI 兼容 /v1）
     #[arg(long, env = "MEMORIA_LLM_URL")]
     llm_url: Option<String>,
@@ -181,21 +187,39 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let db_path = data_dir.join("local-memory.db");
     let store = LocalStore::open(&db_path)?;
-    let embedder = if let Some(url) = args.embedding_url.filter(|s| !s.trim().is_empty()) {
-        tracing::info!(url = %url, model = %args.embedding_model, "using OpenAI-compatible remote embedder");
-        Arc::new(EmbeddingWorker::openai_compatible(
-            OpenAiEmbedConfig {
-                base_url: url,
-                model: args.embedding_model,
-                api_key: args.embedding_api_key,
-                dimension: args.embedding_dim,
-                timeout_secs: 10,
-            },
-            !args.lite,
-        ))
-    } else {
-        Arc::new(EmbeddingWorker::builtin(!args.lite))
-    };
+    // 优先读取本地页面保存的持久化配置，再应用命令行覆盖
+    let mut emb_cfg: EmbeddingConfig = store
+        .get_meta("embedding_config")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if args.lite {
+        emb_cfg.enabled = false;
+    }
+    if let Some(p) = args.embedding_provider {
+        emb_cfg.provider = p;
+    } else if args.embedding_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        emb_cfg.provider = "local-http".into();
+    } else if args.embedding_model_dir.is_some() {
+        emb_cfg.provider = "onnx".into();
+    }
+    if let Some(u) = args.embedding_url {
+        emb_cfg.base_url = Some(u);
+    }
+    if let Some(m) = args.embedding_model {
+        emb_cfg.model = Some(m);
+    }
+    if let Some(d) = args.embedding_model_dir {
+        emb_cfg.model_dir = Some(d);
+    }
+    if let Some(k) = args.embedding_api_key {
+        emb_cfg.api_key = Some(k);
+    }
+    if let Some(dim) = args.embedding_dim {
+        emb_cfg.dimension = dim;
+    }
+    let embedder = Arc::new(EmbeddingWorker::from_config(emb_cfg));
     let extractor = if let Some(url) = args.llm_url.filter(|s| !s.trim().is_empty()) {
         tracing::info!(url = %url, model = %args.llm_model, "using LLM memory extractor (with RuleExtractor fallback)");
         ActiveExtractor::Llm(LlmExtractor::new(LlmExtractorConfig {
@@ -306,6 +330,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/events", post(ingest_event))
         .route("/embedding/status", get(embedding_status))
         .route("/embedding/config", patch(update_embedding_config))
+        .route("/embedding/test", post(test_embedding))
         .route("/index/rebuild", post(rebuild_index))
         .route("/promotions", get(list_promotions).post(create_promotion))
         .route("/promotions/preview", post(preview_promotion))
@@ -851,16 +876,90 @@ async fn embedding_status(State(st): State<Arc<AppState>>) -> Result<impl IntoRe
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EmbeddingConfigPatch {
-    enabled: bool,
+    provider: Option<String>,
+    enabled: Option<bool>,
+    base_url: Option<String>,
+    model: Option<String>,
+    model_dir: Option<String>,
+    api_key: Option<String>,
+    dimension: Option<usize>,
+    idle_unload_secs: Option<u64>,
 }
 
 async fn update_embedding_config(
     State(st): State<Arc<AppState>>,
     Json(req): Json<EmbeddingConfigPatch>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut cfg = st.embedder.status().config;
+    if let Some(v) = req.provider {
+        cfg.provider = v;
+    }
+    if let Some(v) = req.enabled {
+        cfg.enabled = v;
+    }
+    if let Some(v) = req.base_url {
+        cfg.base_url = Some(v).filter(|s| !s.trim().is_empty());
+    }
+    if let Some(v) = req.model {
+        cfg.model = Some(v).filter(|s| !s.trim().is_empty());
+    }
+    if let Some(v) = req.model_dir {
+        cfg.model_dir = Some(v).filter(|s| !s.trim().is_empty());
+    }
+    if let Some(v) = req.api_key {
+        cfg.api_key = Some(v).filter(|s| !s.trim().is_empty());
+    }
+    if let Some(v) = req.dimension {
+        cfg.dimension = v.clamp(64, 4096);
+    }
+    if let Some(v) = req.idle_unload_secs {
+        cfg.idle_unload_secs = v.max(30);
+    }
+    let status = st.embedder.reconfigure(cfg.clone());
+    // 持久化到本地 SQLite，重启后自动生效
+    let st2 = st.clone();
+    let serialized = serde_json::to_string(&cfg).map_err(ApiError::internal)?;
+    let _ = tokio::task::spawn_blocking(move || st2.store.set_meta("embedding_config", &serialized)).await;
+    Ok(Json(status))
+}
+
+#[derive(Deserialize, Default)]
+struct TestEmbedReq {
+    text: Option<String>,
+}
+
+async fn test_embedding(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<TestEmbedReq>,
 ) -> impl IntoResponse {
-    st.embedder.set_enabled(req.enabled);
-    Json(st.embedder.status())
+    let text = req
+        .text
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "HikariPool 数据库连接池超时排障测试".into());
+    let emb = st.embedder.clone();
+    let started = std::time::Instant::now();
+    let res = tokio::task::spawn_blocking(move || emb.embed_one(&text)).await;
+    match res {
+        Ok(Ok(vec)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "dimension": vec.len(),
+                "latencyMs": started.elapsed().as_secs_f64() * 1000.0,
+                "namespace": st.embedder.info().namespace(),
+            })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn rebuild_index(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
