@@ -360,9 +360,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/sessions/{session_id}/distill", post(distill_existing_session))
         .route("/demo/seed", post(seed_demo_memories))
         .route("/embedding/status", get(embedding_status))
-        .route("/embedding/config", patch(update_embedding_config))
+        .route("/embedding/config", patch(update_embedding_config).post(update_embedding_config))
         .route("/embedding/test", post(test_embedding))
         .route("/index/rebuild", post(rebuild_index))
+        .route("/tools/status", get(get_tools_status))
+        .route("/tools/connect", post(connect_tool))
+        .route("/activity", get(get_recent_activity))
+        .route("/export/agents-md", post(export_agents_md))
+        .route("/llm/config", get(get_llm_config).post(save_llm_config))
         .route("/promotions", get(list_promotions).post(create_promotion))
         .route("/promotions/preview", post(preview_promotion))
         .route("/sync/status", get(sync_status))
@@ -1857,4 +1862,397 @@ fn maybe_index_vector(st: &AppState, m: &MemoryUnit) {
             .store
             .upsert_vector(&st.user_id, &m.id, &ns, &m.content_hash, &v);
     }
+}
+
+// ============================================================================
+// 用户视角核心能力 API：本机工具检测与一键接入 / 实时动态 / 导出 AGENTS.md / LLM 精炼配置
+// ============================================================================
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SavedLlmConfig {
+    enabled: bool,
+    base_url: String,
+    model: String,
+    api_key: String,
+}
+
+async fn get_llm_config(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let cfg: SavedLlmConfig = tokio::task::spawn_blocking(move || {
+        st2.store
+            .get_meta("llm_config")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "enabled": cfg.enabled,
+        "baseUrl": cfg.base_url,
+        "model": cfg.model,
+        "hasApiKey": !cfg.api_key.trim().is_empty(),
+    })))
+}
+
+async fn save_llm_config(
+    State(st): State<Arc<AppState>>,
+    Json(mut req): Json<SavedLlmConfig>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        if req.api_key.trim().is_empty() {
+            // 保留已保存的 apiKey（避免前端空值覆盖）
+            if let Some(prev) = st2
+                .store
+                .get_meta("llm_config")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<SavedLlmConfig>(&s).ok())
+            {
+                req.api_key = prev.api_key;
+            }
+        }
+        let s = serde_json::to_string(&req)?;
+        st2.store.set_meta("llm_config", &s)?;
+        Ok(())
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "saved": true })))
+}
+
+fn file_contains_memoria(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|s| s.contains("memoria") || s.contains("127.0.0.1:3721"))
+        .unwrap_or(false)
+}
+
+async fn get_tools_status(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let port = st.port;
+    let tools = tokio::task::spawn_blocking(move || {
+        let home = dirs::home_dir().unwrap_or_default();
+
+        let oc_dir = home.join(".local").join("share").join("opencode");
+        let oc_cfg = home.join(".config").join("opencode").join("opencode.json");
+        let oc_installed = oc_dir.is_dir() || oc_cfg.parent().map(|p| p.is_dir()).unwrap_or(false);
+        let oc_connected = file_contains_memoria(&oc_cfg);
+
+        let codex_dir = home.join(".codex");
+        let codex_cfg = codex_dir.join("config.toml");
+        let codex_installed = codex_dir.is_dir();
+        let codex_connected = file_contains_memoria(&codex_cfg);
+
+        let claude_dir = home.join(".claude");
+        let claude_cfg = claude_dir.join("settings.json");
+        let claude_installed = claude_dir.is_dir();
+        let claude_connected = file_contains_memoria(&claude_cfg);
+
+        let cac_dir = home.join(".cac");
+        let cac_cfg = cac_dir.join("settings.json");
+        let cac_installed = cac_dir.is_dir();
+        let cac_connected = file_contains_memoria(&cac_cfg);
+
+        let gemini_dir = home.join(".gemini");
+        let gemini_cfg = gemini_dir.join("settings.json");
+        let gemini_installed = gemini_dir.is_dir();
+        let gemini_connected = file_contains_memoria(&gemini_cfg);
+
+        let cursor_dir = home.join(".cursor");
+        let cursor_cfg = cursor_dir.join("mcp.json");
+        let cursor_installed = cursor_dir.is_dir();
+        let cursor_connected = file_contains_memoria(&cursor_cfg);
+
+        vec![
+            json!({
+                "id": "opencode",
+                "name": "OpenCode",
+                "installed": oc_installed,
+                "connected": oc_connected,
+                "configPath": oc_cfg.display().to_string(),
+                "mode": "MCP 共享记忆 + SQLite 历史扫描",
+                "canAutoConnect": true,
+            }),
+            json!({
+                "id": "codex",
+                "name": "Codex CLI",
+                "installed": codex_installed,
+                "connected": codex_connected,
+                "configPath": codex_cfg.display().to_string(),
+                "mode": "MCP 共享记忆 + JSONL 历史扫描",
+                "canAutoConnect": true,
+            }),
+            json!({
+                "id": "claude",
+                "name": "Claude Code",
+                "installed": claude_installed,
+                "connected": claude_connected,
+                "configPath": claude_cfg.display().to_string(),
+                "mode": "原生 Hook 自动注入 & 自动沉淀",
+                "canAutoConnect": true,
+            }),
+            json!({
+                "id": "codeagent",
+                "name": "CodeAgentCLI (~/.cac)",
+                "installed": cac_installed,
+                "connected": cac_connected,
+                "configPath": cac_cfg.display().to_string(),
+                "mode": "原生 Hook 自动注入 & 自动沉淀",
+                "canAutoConnect": true,
+            }),
+            json!({
+                "id": "gemini",
+                "name": "Gemini CLI",
+                "installed": gemini_installed,
+                "connected": gemini_connected,
+                "configPath": gemini_cfg.display().to_string(),
+                "mode": "原生 Hook + MCP 共享记忆",
+                "canAutoConnect": true,
+            }),
+            json!({
+                "id": "cursor",
+                "name": "Cursor",
+                "installed": cursor_installed,
+                "connected": cursor_connected,
+                "configPath": cursor_cfg.display().to_string(),
+                "mode": "MCP Server + 透明 Proxy",
+                "canAutoConnect": true,
+            }),
+        ]
+    })
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({
+        "proxyUrl": format!("http://127.0.0.1:{port}/proxy/v1"),
+        "tools": tools,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectToolReq {
+    tool_id: String,
+}
+
+async fn connect_tool(
+    State(_st): State<Arc<AppState>>,
+    Json(req): Json<ConnectToolReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tool_id = req.tool_id.clone();
+    let msg = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("无法定位用户主目录"))?;
+        let memoria_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(if cfg!(windows) { "memoria.exe" } else { "memoria" })))
+            .filter(|p| p.is_file())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "memoria".into());
+
+        match tool_id.as_str() {
+            "opencode" => {
+                let path = home.join(".config").join("opencode").join("opencode.json");
+                if let Some(p) = path.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                let mut val: serde_json::Value = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                let obj = val.as_object_mut().ok_or_else(|| anyhow::anyhow!("opencode.json 不是合法 JSON 对象"))?;
+                let mcp = obj.entry("mcp").or_insert_with(|| json!({}));
+                if let Some(m) = mcp.as_object_mut() {
+                    m.insert(
+                        "memoria".into(),
+                        json!({
+                            "type": "local",
+                            "command": [memoria_bin, "mcp"],
+                            "enabled": true
+                        }),
+                    );
+                }
+                std::fs::write(&path, serde_json::to_string_pretty(&val)?)?;
+                Ok(format!("已将知微 MCP 写入 {}", path.display()))
+            }
+            "codex" => {
+                let path = home.join(".codex").join("config.toml");
+                if let Some(p) = path.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                let existing = std::fs::read_to_string(&path).unwrap_or_default();
+                if !existing.contains("[mcp_servers.memoria]") {
+                    let escaped = memoria_bin.replace('\\', "\\\\");
+                    let block = format!(
+                        "\n[mcp_servers.memoria]\ncommand = \"{escaped}\"\nargs = [\"mcp\"]\n"
+                    );
+                    std::fs::write(&path, format!("{existing}{block}"))?;
+                }
+                Ok(format!("已将知微 MCP 写入 {}", path.display()))
+            }
+            "claude" | "codeagent" => {
+                let dir_name = if tool_id == "codeagent" { ".cac" } else { ".claude" };
+                let path = home.join(dir_name).join("settings.json");
+                if let Some(p) = path.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                let mut val: serde_json::Value = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                let obj = val.as_object_mut().ok_or_else(|| anyhow::anyhow!("settings.json 不是合法 JSON 对象"))?;
+                let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
+                if let Some(h) = hooks.as_object_mut() {
+                    let hook_cmd = format!("\"{memoria_bin}\" hook");
+                    for ev in ["UserPromptSubmit", "PostToolUse", "SessionStart"] {
+                        let arr = h.entry(ev).or_insert_with(|| json!([]));
+                        if let Some(list) = arr.as_array_mut() {
+                            let already = list.iter().any(|x| x.to_string().contains("memoria"));
+                            if !already {
+                                list.push(json!({
+                                    "matcher": "*",
+                                    "hooks": [{ "type": "command", "command": format!("{hook_cmd} --event {ev}") }]
+                                }));
+                            }
+                        }
+                    }
+                }
+                std::fs::write(&path, serde_json::to_string_pretty(&val)?)?;
+                Ok(format!("已写入知微原生 Hook 到 {}", path.display()))
+            }
+            "gemini" | "cursor" => {
+                let path = if tool_id == "gemini" {
+                    home.join(".gemini").join("settings.json")
+                } else {
+                    home.join(".cursor").join("mcp.json")
+                };
+                if let Some(p) = path.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                let mut val: serde_json::Value = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                let obj = val.as_object_mut().ok_or_else(|| anyhow::anyhow!("配置文件不是合法 JSON 对象"))?;
+                let servers = obj.entry("mcpServers").or_insert_with(|| json!({}));
+                if let Some(m) = servers.as_object_mut() {
+                    m.insert(
+                        "memoria".into(),
+                        json!({ "command": memoria_bin, "args": ["mcp"] }),
+                    );
+                }
+                std::fs::write(&path, serde_json::to_string_pretty(&val)?)?;
+                Ok(format!("已将知微 MCP 写入 {}", path.display()))
+            }
+            _ => anyhow::bail!("不支持的工具标识: {tool_id}"),
+        }
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(json!({ "connected": true, "message": msg })))
+}
+
+async fn get_recent_activity(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let mut mems = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
+        mems.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let recent_memories: Vec<serde_json::Value> = mems
+            .into_iter()
+            .take(10)
+            .map(|m| {
+                json!({
+                    "kind": if m.hit_count > 0 { "reused" } else { "saved" },
+                    "id": m.id,
+                    "title": m.title,
+                    "repoId": m.scope.repo_id,
+                    "memoryType": m.memory_type,
+                    "hitCount": m.hit_count,
+                    "updatedAt": m.updated_at,
+                })
+            })
+            .collect();
+        let sessions = st2.store.list_sessions(&st2.user_id, 10)?;
+        Ok(json!({
+            "recentMemories": recent_memories,
+            "recentSessions": sessions,
+        }))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ExportAgentsMdReq {
+    repo_id: Option<String>,
+}
+
+async fn export_agents_md(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ExportAgentsMdReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let mems = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
+        let filtered: Vec<MemoryUnit> = mems
+            .into_iter()
+            .filter(|m| m.state != memoria_core::LifecycleState::Quarantined)
+            .filter(|m| match req.repo_id.as_deref() {
+                Some("PERSONAL") => m.scope.repo_id.is_none(),
+                Some(r) if !r.is_empty() && r != "ALL" => {
+                    m.scope.repo_id.as_deref() == Some(r) || m.scope.repo_id.is_none()
+                }
+                _ => true,
+            })
+            .collect();
+
+        let scope_name = req
+            .repo_id
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "ALL")
+            .unwrap_or("全局");
+        let mut md = format!(
+            "# Engineering Memory Rules（由 知微 · Memoria 自动生成）\n\n> 适用范围：{scope_name} · 共 {} 条有效经验\n\n",
+            filtered.len()
+        );
+        for (i, m) in filtered.iter().enumerate() {
+            md.push_str(&format!("## {}. {}\n", i + 1, m.title));
+            if let Some(r) = &m.scope.repo_id {
+                md.push_str(&format!("- **项目**：`{r}`\n"));
+            }
+            if !m.problem.trim().is_empty() {
+                md.push_str(&format!("- **场景/问题**：{}\n", m.problem.trim()));
+            }
+            if let Some(rc) = &m.root_cause {
+                if !rc.trim().is_empty() {
+                    md.push_str(&format!("- **根因**：{}\n", rc.trim()));
+                }
+            }
+            if !m.solution.trim().is_empty() {
+                md.push_str(&format!("- **解法/规范**：{}\n", m.solution.trim()));
+            }
+            if let Some(ap) = &m.anti_pattern {
+                if !ap.trim().is_empty() {
+                    md.push_str(&format!("- **避坑提醒**：{}\n", ap.trim()));
+                }
+            }
+            md.push('\n');
+        }
+        Ok(json!({
+            "count": filtered.len(),
+            "filename": "AGENTS.md",
+            "markdown": md,
+        }))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(out))
 }
