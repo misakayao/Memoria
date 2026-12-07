@@ -32,4 +32,5 @@ hex.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ureq.workspace = true
+rusqlite.workspace = true
 anyhow.workspace = true

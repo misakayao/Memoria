@@ -829,6 +829,72 @@ async fn scan_local_cli_sessions(
                 }
             }
         }
+        // 5) OpenCode SQLite (~/.local/share/opencode/opencode.db)
+        if source == "all" || source == "opencode" {
+            let oc_db = home
+                .join(".local")
+                .join("share")
+                .join("opencode")
+                .join("opencode.db");
+            if oc_db.is_file() {
+                let oc_sessions = read_opencode_sessions(&oc_db, 15);
+                for (sid, title, dir, transcript) in oc_sessions {
+                    scanned_files += 1;
+                    let inferred_repo = req.repo_id.clone().or_else(|| {
+                        std::path::Path::new(&dir)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                    });
+                    let (events, mut proposals) = distill_transcript(
+                        &transcript,
+                        &st2.user_id,
+                        &sid,
+                        inferred_repo.as_deref(),
+                        &existing,
+                    );
+                    for p in &mut proposals {
+                        if !title.is_empty() && !title.starts_with("测试") {
+                            p.draft.title = format!("OpenCode · {}", title);
+                        }
+                        if !p.draft.tags.iter().any(|t| t == "opencode") {
+                            p.draft.tags.push("opencode".into());
+                        }
+                    }
+                    if req.commit {
+                        for ev in &events {
+                            let _ = st2.store.insert_event(ev);
+                        }
+                        for p in &proposals {
+                            if p.operation == DistillOp::Add {
+                                if let Ok(unit) = p.draft.clone().into_unit(&st2.user_id) {
+                                    if st2.store.find_by_content_hash(&st2.user_id, &unit.content_hash)?.is_none() {
+                                        st2.store.upsert_memory(&unit)?;
+                                        for rel in detect_near_conflicts(&unit, &existing) {
+                                            let _ = st2.store.add_relation(&rel);
+                                        }
+                                        maybe_index_vector(&st2, &unit);
+                                        created_all.push(unit);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = st2.store.mark_session_distilled(&sid);
+                    }
+                    for p in proposals {
+                        proposals_all.push(json!({
+                            "source": "OpenCode",
+                            "file": format!("opencode.db#{}", sid),
+                            "sessionId": sid,
+                            "title": title,
+                            "directory": dir,
+                            "proposal": p,
+                        }));
+                    }
+                }
+            }
+        }
         Ok(json!({
             "scannedFiles": scanned_files,
             "proposalCount": proposals_all.len(),
@@ -874,6 +940,88 @@ fn walk_local_jsonl(dir: &std::path::Path, max_files: usize, only_transcript_nam
                     }
                 }
             }
+        }
+    }
+    out
+}
+
+/// 只读扫描 OpenCode 的 SQLite 数据库 (`~/.local/share/opencode/opencode.db`)，
+/// 提取最近若干个顶层会话（跳过空白/纯测试会话）的对话文本。
+fn read_opencode_sessions(
+    db_path: &std::path::Path,
+    limit: usize,
+) -> Vec<(String, String, String, String)> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, title, directory FROM session
+         WHERE parent_id IS NULL
+           AND length(trim(title)) >= 4
+           AND title NOT IN ('测试消息', '测试对话', 'test', 'New session')
+         ORDER BY time_updated DESC
+         LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map([limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    let Ok(mut msg_stmt) = conn.prepare(
+        "SELECT m.data, p.data
+         FROM message m
+         JOIN part p ON p.message_id = m.id
+         WHERE m.session_id = ?1
+         ORDER BY m.time_created ASC, p.time_created ASC
+         LIMIT 120",
+    ) else {
+        return out;
+    };
+
+    for (sid, title, dir) in rows {
+        let mut turns = Vec::new();
+        if let Ok(pairs) = msg_stmt.query_map([&sid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for pair in pairs.flatten() {
+                let Ok(m_val) = serde_json::from_str::<serde_json::Value>(&pair.0) else {
+                    continue;
+                };
+                let Ok(p_val) = serde_json::from_str::<serde_json::Value>(&pair.1) else {
+                    continue;
+                };
+                let role = m_val.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                let ptype = p_val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ptype == "text" {
+                    if let Some(txt) = p_val.get("text").and_then(|v| v.as_str()) {
+                        let t = txt.trim();
+                        if t.len() < 4 {
+                            continue;
+                        }
+                        let snippet: String = t.chars().take(600).collect();
+                        if role == "user" {
+                            turns.push(format!("User: {snippet}"));
+                        } else if role == "assistant" {
+                            turns.push(format!("Assistant: {snippet}"));
+                        }
+                    }
+                }
+            }
+        }
+        if turns.len() >= 2 {
+            out.push((sid, title, dir, turns.join("\n")));
         }
     }
     out
