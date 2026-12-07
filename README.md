@@ -7,6 +7,8 @@
 
 *一人踩坑，多人免疫；一次积累，持续复用。*
 
+🌐 **在线演示主页（GitHub Pages）**：https://misakayao.github.io/Memoria/
+
 ---
 
 ## 四域五池（The Memoria Spectrum）
