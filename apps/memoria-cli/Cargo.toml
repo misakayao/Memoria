@@ -14,6 +14,7 @@ memoria-core.workspace = true
 memoria-context.workspace = true
 memoria-distill.workspace = true
 clap.workspace = true
+inquire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

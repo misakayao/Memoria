@@ -748,46 +748,45 @@ fn run_init(
         }
         list
     } else {
-        println!("\n2. 请选择要接入的 Coding CLI 工具（支持全选或多选）:");
-        let mut detected_list = Vec::new();
-        for (i, k) in ToolKind::ALL.iter().enumerate() {
-            let det = k.detected(&home, &cwd);
-            if det {
-                detected_list.push(*k);
-            }
-            println!(
-                "   [{}] ({}) {} {}",
-                i + 1,
-                k.id(),
-                k.label(),
-                if det { "★ 已检测到" } else { "" }
-            );
-        }
-        print!("\n输入编号（逗号分隔如 1,2,3），输入 all 全选，直接回车默认接入已检测到工具: ");
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if detected_list.is_empty() {
-                vec![ToolKind::ClaudeCode, ToolKind::CodeAgent]
-            } else {
-                detected_list
-            }
-        } else if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
-            ToolKind::ALL.to_vec()
-        } else {
-            let mut list = Vec::new();
-            for part in trimmed.split([',', ' ', '，']).filter(|s| !s.is_empty()) {
-                if let Some(k) = ToolKind::from_str_loose(part) {
-                    if !list.contains(&k) {
-                        list.push(k);
-                    }
+        let mut defaults = Vec::new();
+        let options: Vec<String> = ToolKind::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let det = k.detected(&home, &cwd);
+                if det {
+                    defaults.push(i);
                 }
-            }
-            list
+                format!(
+                    "{:<12} {}{}",
+                    k.id(),
+                    k.label(),
+                    if det { "  ★ 已检测到" } else { "" }
+                )
+            })
+            .collect();
+        if defaults.is_empty() {
+            defaults.push(0);
+            defaults.push(1);
         }
+        let chosen = inquire::MultiSelect::new(
+            "请选择要接入知微记忆的 Coding CLI 工具（默认已勾选本机检测到的工具）:",
+            options.clone(),
+        )
+        .with_default(&defaults)
+        .with_help_message("↑↓ 移动 · Space 勾选/取消 · → 全选 · ← 清空 · Enter 确认")
+        .prompt()
+        .map_err(|e| anyhow!("已取消选择: {e}"))?;
+
+        chosen
+            .into_iter()
+            .filter_map(|label| {
+                options
+                    .iter()
+                    .position(|o| o == &label)
+                    .map(|idx| ToolKind::ALL[idx])
+            })
+            .collect()
     };
 
     let exe_str = std::env::current_exe()
