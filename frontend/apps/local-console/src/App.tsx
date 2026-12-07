@@ -90,13 +90,6 @@ const TRUST_LABEL: Record<string, string> = {
   UNVERIFIED: '待确认',
 };
 
-const PAGE_MOTION = {
-  initial: { opacity: 0, y: 10 },
-  animate: { opacity: 1, y: 0 },
-  exit: { opacity: 0, y: -8 },
-  transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] as const },
-};
-
 export default function App() {
   const [token, setToken] = useState(bootstrapToken());
   const [tokenInput, setTokenInput] = useState(token);
@@ -703,10 +696,9 @@ export default function App() {
         )}
         {error && <div className="banner">{error}</div>}
 
-        <AnimatePresence mode="wait">
-          {/* ==================== 1. 工具与动态 ==================== */}
-          {tab === 'tools' && (
-            <motion.section key="tools" {...PAGE_MOTION}>
+        {/* ==================== 1. 工具与动态 ==================== */}
+        {tab === 'tools' && (
+          <section key="tools" className="page-enter">
               <div className="page-header">
                 <div>
                   <h2 className="page-title">
@@ -728,13 +720,10 @@ export default function App() {
 
               <div className="grid-tools">
                 {(toolsData?.tools || []).map((t: any, idx: number) => (
-                  <motion.div
+                  <div
                     key={t.id}
-                    initial={{ opacity: 0, y: 12 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ delay: idx * 0.04, duration: 0.22 }}
-                    className={`card card-interactive ${t.connected ? 'card-connected' : ''}`}
-                    style={{ marginBottom: 0, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 12 }}
+                    className={`card card-interactive card-enter ${t.connected ? 'card-connected' : ''}`}
+                    style={{ marginBottom: 0, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 12, animationDelay: `${idx * 35}ms` }}
                   >
                     <div>
                       <div className="row spread" style={{ marginBottom: 8 }}>
@@ -765,7 +754,7 @@ export default function App() {
                         {connectingId === t.id ? '写入中...' : t.connected ? '重新写入' : '一键接入'}
                       </button>
                     </div>
-                  </motion.div>
+                  </div>
                 ))}
               </div>
 
@@ -821,12 +810,12 @@ export default function App() {
                   </div>
                 )}
               </div>
-            </motion.section>
+            </section>
           )}
 
           {/* ==================== 2. 待审收件箱 ==================== */}
           {tab === 'inbox' && (
-            <motion.section key="inbox" {...PAGE_MOTION}>
+            <section key="inbox" className="page-enter">
               <div className="page-header">
                 <div>
                   <h2 className="page-title">
@@ -969,12 +958,12 @@ export default function App() {
                   ))}
                 </AnimatePresence>
               )}
-            </motion.section>
+            </section>
           )}
 
           {/* ==================== 3. 记忆库 ==================== */}
           {tab === 'memories' && (
-            <motion.section key="memories" {...PAGE_MOTION}>
+            <section key="memories" className="page-enter">
               <div className="page-header">
                 <div>
                   <h2 className="page-title">
@@ -1071,13 +1060,10 @@ export default function App() {
               </div>
 
               {visibleMemories.map((m, idx) => (
-                <motion.div
+                <div
                   key={m.id}
-                  layout
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: Math.min(idx * 0.03, 0.25), duration: 0.2 }}
-                  className="card card-interactive"
+                  className="card card-interactive card-enter"
+                  style={{ animationDelay: `${Math.min(idx * 28, 220)}ms` }}
                 >
                   <div className="row spread" style={{ alignItems: 'flex-start', gap: 12 }}>
                     <div style={{ flex: 1 }}>
@@ -1201,14 +1187,14 @@ export default function App() {
                       </motion.div>
                     )}
                   </AnimatePresence>
-                </motion.div>
+                </div>
               ))}
-            </motion.section>
+            </section>
           )}
 
           {/* ==================== 4. 系统设置 ==================== */}
           {tab === 'settings' && (
-            <motion.section key="settings" {...PAGE_MOTION}>
+            <section key="settings" className="page-enter">
               <div className="page-header">
                 <div>
                   <h2 className="page-title">
@@ -1427,9 +1413,8 @@ export default function App() {
                   </div>
                 </div>
               )}
-            </motion.section>
+            </section>
           )}
-        </AnimatePresence>
       </main>
 
       {/* 优雅的毛玻璃导出预览弹窗（SKILL.md / AGENTS.md） */}
