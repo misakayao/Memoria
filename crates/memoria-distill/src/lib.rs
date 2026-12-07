@@ -5,6 +5,8 @@
 //! - 借鉴 Mem0：结合已有记忆执行 ADD / UPDATE / DELETE / NOOP / CONFLICT 提议；
 //! - 确定性优先：只在明确工程状态跃迁（Fail → Pass、DTS 闭环、Review 修复）时提取高价值记忆。
 
+pub mod skill;
+
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};

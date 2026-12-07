@@ -11,6 +11,7 @@ memoria-embedding.workspace = true
 memoria-retrieval.workspace = true
 memoria-organization.workspace = true
 memoria-sync.workspace = true
+memoria-distill.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

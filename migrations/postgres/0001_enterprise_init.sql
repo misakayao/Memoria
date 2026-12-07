@@ -200,6 +200,20 @@ CREATE TABLE IF NOT EXISTS retrieval_stats (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Phase 3: Memory -> Knowledge -> Capability / Skill 资产表
+CREATE TABLE IF NOT EXISTS skills (
+    id                TEXT PRIMARY KEY,
+    slug              TEXT NOT NULL UNIQUE,
+    organization_id   TEXT NOT NULL REFERENCES organizations(id),
+    team_id           TEXT REFERENCES teams(id),
+    source_memory_id  TEXT NOT NULL REFERENCES memories(id),
+    status            TEXT NOT NULL DEFAULT 'CANDIDATE' CHECK (status IN ('CANDIDATE', 'PUBLISHED', 'DEPRECATED')),
+    body              JSONB NOT NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_skills_org ON skills(organization_id, status);
+
 -- Row-Level Security 纵深防御（应用层设置 app.current_org_id 后生效）
 ALTER TABLE memories ENABLE ROW LEVEL SECURITY;
 DO $$

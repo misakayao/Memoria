@@ -88,6 +88,12 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         open: bool,
     },
+    /// 将本地记忆固化为可执行 Skill (SKILL.md)
+    Skill {
+        id: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Agent 生命周期 Hook 适配器（静默降级，始终以 0 退出）
     Hook {
         #[command(subcommand)]
@@ -306,6 +312,20 @@ fn run(cli: Cli) -> Result<()> {
                         .args(["/C", "start", "", &info.console_url])
                         .spawn();
                 }
+            }
+        }
+        Cmd::Skill { id, out } => {
+            let detail = api_get(&info, &format!("/memories/{id}"))?;
+            let mem: memoria_core::MemoryUnit = serde_json::from_value(detail["memory"].clone())?;
+            let skill = memoria_distill::skill::synthesize_skill(&mem);
+            if let Some(path) = out {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&path, &skill.markdown)?;
+                println!("已固化 Skill [{}] → {}", skill.slug, path.display());
+            } else {
+                println!("{}", skill.markdown);
             }
         }
         Cmd::Hook { .. } => unreachable!(),

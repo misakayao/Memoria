@@ -16,6 +16,7 @@ memoria-embedding.workspace = true
 memoria-retrieval.workspace = true
 memoria-storage.workspace = true
 memoria-governance.workspace = true
+memoria-distill.workspace = true
 memoria-organization.workspace = true
 memoria-sync.workspace = true
 tokio.workspace = true

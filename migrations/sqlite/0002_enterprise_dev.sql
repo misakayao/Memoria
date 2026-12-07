@@ -202,3 +202,16 @@ CREATE TABLE IF NOT EXISTS retrieval_stats (
     latency_ms       REAL NOT NULL,
     created_at       TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS skills (
+    id                TEXT PRIMARY KEY,
+    slug              TEXT NOT NULL UNIQUE,
+    organization_id   TEXT NOT NULL,
+    team_id           TEXT,
+    source_memory_id  TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'CANDIDATE',
+    body              TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ent_skills_org ON skills(organization_id, status);

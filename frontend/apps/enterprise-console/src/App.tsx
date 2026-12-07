@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, getJwt, setJwt } from './api';
 
-type Tab = 'overview' | 'orgs' | 'knowledge' | 'governance' | 'audit';
+type Tab = 'overview' | 'orgs' | 'knowledge' | 'governance' | 'wisdom' | 'skills' | 'audit';
 
 export default function App() {
   const [jwt, setJwtState] = useState<string>(() => getJwt());
@@ -15,6 +15,9 @@ export default function App() {
   const [memories, setMemories] = useState<any[]>([]);
   const [promotions, setPromotions] = useState<any[]>([]);
   const [audits, setAudits] = useState<any[]>([]);
+  const [crossStats, setCrossStats] = useState<any>(null);
+  const [genResult, setGenResult] = useState<any>(null);
+  const [skills, setSkills] = useState<any[]>([]);
 
   const [orgName, setOrgName] = useState('');
   const [orgCode, setOrgCode] = useState('');
@@ -51,16 +54,20 @@ export default function App() {
       const curOrg = orgId || (o[0]?.id ?? '');
       if (!orgId && curOrg) setOrgId(curOrg);
       if (curOrg) {
-        const [t, m, p, au] = await Promise.all([
+        const [t, m, p, au, cs, sk] = await Promise.all([
           api<any[]>(`/orgs/${curOrg}/teams`),
           api<any[]>(`/memories?orgId=${curOrg}`),
           api<any[]>(`/promotions?orgId=${curOrg}`),
           api<any[]>(`/audit-logs?orgId=${curOrg}`).catch(() => []),
+          api<any>(`/orgs/${curOrg}/cross-team-stats`).catch(() => null),
+          api<any[]>(`/skills?orgId=${curOrg}`).catch(() => []),
         ]);
         setTeams(t);
         setMemories(m);
         setPromotions(p);
         setAudits(au);
+        setCrossStats(cs);
+        setSkills(sk);
       }
     } catch (e: any) {
       setError(e.message);
@@ -86,8 +93,32 @@ export default function App() {
     refresh();
   };
 
-  const actMemory = async (id: string, action: 'activate' | 'quarantine') => {
+  const actMemory = async (id: string, action: 'activate' | 'quarantine' | 'rollback' | 'revalidate') => {
     await api(`/memories/${id}/${action}`, { method: 'POST', body: JSON.stringify({ reason: `console ${action}` }) });
+    refresh();
+  };
+
+  const synthesizeSkill = async (id: string) => {
+    await api(`/memories/${id}/synthesize-skill`, { method: 'POST' });
+    setTab('skills');
+    refresh();
+  };
+
+  const publishSkill = async (id: string) => {
+    await api(`/skills/${id}/publish`, { method: 'POST' });
+    refresh();
+  };
+
+  const runGeneralize = async (commit: boolean) => {
+    if (!orgId) return;
+    const res = await api(`/orgs/${orgId}/generalize`, { method: 'POST', body: JSON.stringify({ commit }) });
+    setGenResult(res);
+    refresh();
+  };
+
+  const sweepExpired = async () => {
+    if (!orgId) return;
+    await api(`/orgs/${orgId}/sweep-expired`, { method: 'POST' });
     refresh();
   };
 
@@ -110,6 +141,8 @@ export default function App() {
               ['orgs', '组织 / 团队 / 仓库'],
               ['knowledge', '共享知识 (L2 / L3)'],
               ['governance', '知识治理工作台'],
+              ['wisdom', 'L3 组织智慧 & 泛化'],
+              ['skills', '能力固化 (Skills)'],
               ['audit', '审计日志'],
             ] as [Tab, string][]
           ).map(([k, label]) => (
@@ -196,7 +229,9 @@ export default function App() {
                   </div>
                   <div className="row">
                     {m.state !== 'ACTIVE' && <button className="primary" onClick={() => actMemory(m.id, 'activate')}>转正激活</button>}
-                    {m.state !== 'QUARANTINED' && <button className="danger" onClick={() => actMemory(m.id, 'quarantine')}>隔离</button>}
+                    {m.state === 'EXPIRED' && <button className="secondary" onClick={() => actMemory(m.id, 'revalidate')}>复验续期</button>}
+                    <button className="secondary" onClick={() => synthesizeSkill(m.id)}>固化 Skill</button>
+                    {m.state !== 'QUARANTINED' && <button className="danger" onClick={() => actMemory(m.id, 'rollback')}>级联回滚</button>}
                   </div>
                 </div>
                 <div className="muted" style={{ marginTop: 6 }}>{m.problem} → {m.solution}</div>
@@ -226,6 +261,50 @@ export default function App() {
                 <div className="muted" style={{ marginTop: 6 }}>聚类簇: {p.clusterKey} · 贡献者: {p.contributorHash}</div>
               </div>
             ))}
+          </section>
+        )}
+
+        {tab === 'wisdom' && (
+          <section>
+            <h2>Organization Wisdom · 跨团队知识泛化与复利</h2>
+            <div className="card row">
+              <button className="secondary" onClick={() => runGeneralize(false)}>扫描跨团队泛化候选 (≥3 团队)</button>
+              <button className="primary" onClick={() => runGeneralize(true)}>提交生成 L3-Org (Canary)</button>
+              <button className="secondary" onClick={sweepExpired}>扫描并标记过期知识</button>
+            </div>
+            {crossStats && (
+              <div className="card">
+                <h3>跨团队知识复利统计</h3>
+                <pre>{JSON.stringify(crossStats, null, 2)}</pre>
+              </div>
+            )}
+            {genResult && (
+              <div className="card">
+                <h3>泛化扫描结果</h3>
+                <pre>{JSON.stringify(genResult, null, 2)}</pre>
+              </div>
+            )}
+          </section>
+        )}
+
+        {tab === 'skills' && (
+          <section>
+            <h2>Memory → Knowledge → Capability / Skill 资产库</h2>
+            {skills.map((s) => (
+              <div key={s.id} className="card">
+                <div className="row spread">
+                  <div>
+                    <span className="pill p-org">{s.status}</span>
+                    <strong>{s.name}</strong> <span className="muted">({s.slug})</span>
+                  </div>
+                  {s.status !== 'PUBLISHED' && (
+                    <button className="primary" onClick={() => publishSkill(s.id)}>发布至组织能力库</button>
+                  )}
+                </div>
+                <pre style={{ marginTop: 10 }}>{s.markdown}</pre>
+              </div>
+            ))}
+            {skills.length === 0 && <div className="muted">暂无 Skill 资产，可在「共享知识」中点击“固化 Skill”生成。</div>}
           </section>
         )}
 

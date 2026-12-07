@@ -25,7 +25,9 @@ use memoria_core::{
     EvidenceRecord, LifecycleState, MemoryPatch, MemoryRelation, MemoryScope, MemoryType,
     MemoryUnit, Pool, Priority, RelationKind, SourceKind, TrustLevel,
 };
+use memoria_distill::skill::synthesize_skill;
 use memoria_embedding::EmbeddingWorker;
+use memoria_governance::{cascade_rollback_ids, find_l3_candidates};
 use memoria_organization::{
     authorize, resolve_policy, Action, AuditLog, EntityStatus, Membership, MembershipStatus,
     Organization, PolicyDocument, Principal, Repository, ResourceGrant, ResourceRef, Role,
@@ -159,6 +161,9 @@ fn build_router(state: Arc<ServerState>, console_dir: Option<PathBuf>) -> Router
         .route("/orgs/{org_id}/teams", get(list_teams).post(create_team))
         .route("/orgs/{org_id}/members", get(list_org_members).post(add_org_member))
         .route("/orgs/{org_id}/policies", get(get_org_policy).put(put_org_policy))
+        .route("/orgs/{org_id}/generalize", post(generalize_org_knowledge))
+        .route("/orgs/{org_id}/sweep-expired", post(sweep_expired))
+        .route("/orgs/{org_id}/cross-team-stats", get(cross_team_stats))
         // 团队与仓库
         .route("/teams/{team_id}", get(get_team))
         .route("/teams/{team_id}/members", get(list_team_members).post(add_team_member))
@@ -171,6 +176,12 @@ fn build_router(state: Arc<ServerState>, console_dir: Option<PathBuf>) -> Router
         .route("/memories/{id}/quarantine", post(quarantine_memory))
         .route("/memories/{id}/activate", post(activate_memory))
         .route("/memories/{id}/supersede", post(supersede_memory))
+        .route("/memories/{id}/revalidate", post(revalidate_memory))
+        .route("/memories/{id}/rollback", post(rollback_memory))
+        .route("/memories/{id}/synthesize-skill", post(synthesize_skill_handler))
+        // 能力固化 (Skills)
+        .route("/skills", get(list_skills))
+        .route("/skills/{id}/publish", post(publish_skill))
         // 晋升与治理
         .route("/promotions", get(list_promotions).post(submit_promotion))
         .route("/promotions/{id}/approve", post(approve_promotion))
@@ -1164,4 +1175,266 @@ fn index_enterprise_vector(st: &ServerState, m: &MemoryUnit) {
             let _ = st.store.upsert_vector(oid, &m.id, &ns, &v);
         }
     }
+}
+
+// ==================== Phase 3: L3 Generalization, Revalidation, Cascade Rollback & Skills ====================
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GeneralizeReq {
+    #[serde(default)]
+    commit: bool,
+    min_teams: Option<usize>,
+}
+
+async fn generalize_org_knowledge(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+    Json(req): Json<GeneralizeReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize(
+        &p,
+        Action::WriteMemory,
+        &ResourceRef {
+            org_id: Some(&org_id),
+            pool: Some(Pool::L3Org),
+            ..Default::default()
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+
+    let policy_doc = st.store.get_policy(ScopeKind::Organization, &org_id).map_err(ApiError::internal)?;
+    let eff = resolve_policy(&policy_doc.into_iter().collect::<Vec<_>>());
+    let min_teams = req.min_teams.unwrap_or(eff.min_teams_l2_to_l3);
+
+    let all_l2 = st
+        .store
+        .list_memories(&org_id, Some(Pool::L2Team), None, None)
+        .map_err(ApiError::internal)?;
+    let candidates = find_l3_candidates(&all_l2, min_teams);
+
+    let mut created_l3 = Vec::new();
+    if req.commit {
+        let now = Utc::now();
+        for c in &candidates {
+            let mut m = MemoryUnit {
+                id: new_id(),
+                pool: Pool::L3Org,
+                memory_type: c.memory_type,
+                title: c.suggested_title.clone(),
+                problem: c.problem.clone(),
+                root_cause: c.root_cause.clone(),
+                solution: c.solution.clone(),
+                anti_pattern: c.anti_pattern.clone(),
+                applicability: c.merged_applicability.clone(),
+                limitations: Vec::new(),
+                tags: vec!["l3-generalized".into()],
+                scope: MemoryScope {
+                    user_id: p.user_id.clone(),
+                    repo_id: None,
+                    team_id: None,
+                    organization_id: Some(org_id.clone()),
+                    path_globs: Vec::new(),
+                    symbols: Vec::new(),
+                    error_codes: Vec::new(),
+                    tech_stack: c.merged_tech_stack.clone(),
+                },
+                trust: TrustLevel::Verified,
+                state: LifecycleState::Canary,
+                priority: c.memory_type.default_priority(Pool::L3Org),
+                source_kind: SourceKind::Experience,
+                version: 1,
+                content_hash: String::new(),
+                evidence_refs: c.source_memory_ids.clone(),
+                hit_count: 0,
+                positive_feedback: 0,
+                negative_feedback: 0,
+                promotable: false,
+                created_at: now,
+                updated_at: now,
+                last_hit_at: None,
+                valid_until: Some(now + chrono::Duration::days(180)),
+            };
+            m.recompute_hash();
+            st.store.upsert_memory(&m, eff.canary_ratio).map_err(ApiError::internal)?;
+            index_enterprise_vector(&st, &m);
+            // 记录 DERIVED_FROM 血缘，支持后续级联回滚
+            for src_id in &c.source_memory_ids {
+                let _ = st.store.add_relation(&MemoryRelation {
+                    id: new_id(),
+                    from_id: m.id.clone(),
+                    to_id: src_id.clone(),
+                    kind: RelationKind::DerivedFrom,
+                    evidence_ref: Some(c.cluster_key.clone()),
+                    created_at: now,
+                });
+            }
+            let _ = st.store.record_lifecycle(&org_id, &m.id, None, LifecycleState::Canary, &p.user_id, "L3 cross-team generalization");
+            audit(&st.store, &p.user_id, Some(&org_id), "GENERALIZE_L3", "Memory", &m.id, json!({ "sourceTeams": c.source_team_ids, "cluster": c.cluster_key }));
+            created_l3.push(m);
+        }
+    }
+
+    Ok(Json(json!({
+        "minTeamsRequired": min_teams,
+        "candidates": candidates,
+        "createdL3Memories": created_l3,
+    })))
+}
+
+async fn sweep_expired(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize(&p, Action::ManageOrg, &ResourceRef { org_id: Some(&org_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    let expired = st.store.sweep_expired(&org_id).map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(&org_id), "SWEEP_EXPIRED", "Organization", &org_id, json!({ "expiredCount": expired.len() }));
+    Ok(Json(json!({ "expiredIds": expired })))
+}
+
+async fn cross_team_stats(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !p.is_platform_admin() && !p.org_ids.contains(&org_id) && !p.is_org_admin(&org_id) {
+        return Err(ApiError::forbidden("no access to org stats"));
+    }
+    Ok(Json(st.store.cross_team_stats(&org_id).map_err(ApiError::internal)?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RevalidateReq {
+    extend_days: Option<i64>,
+    reason: Option<String>,
+}
+
+async fn revalidate_memory(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<RevalidateReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut m = st.store.get_memory(&id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("memory not found"))?;
+    authorize(
+        &p,
+        Action::CurateMemory,
+        &ResourceRef {
+            org_id: m.scope.organization_id.as_deref(),
+            team_id: m.scope.team_id.as_deref(),
+            repo_id: m.scope.repo_id.as_deref(),
+            pool: Some(m.pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+    let from = m.state;
+    if m.state == LifecycleState::Expired {
+        m.state = m.state.transition(LifecycleState::Active).map_err(|e| ApiError::bad(e.to_string()))?;
+    }
+    let days = req.extend_days.unwrap_or(90).clamp(7, 730);
+    m.valid_until = Some(Utc::now() + chrono::Duration::days(days));
+    m.updated_at = Utc::now();
+    st.store.upsert_memory(&m, 1.0).map_err(ApiError::internal)?;
+    if let Some(oid) = m.scope.organization_id.as_deref() {
+        let reason = req.reason.as_deref().unwrap_or("revalidated");
+        let _ = st.store.record_lifecycle(oid, &m.id, Some(from), m.state, &p.user_id, reason);
+        audit(&st.store, &p.user_id, Some(oid), "REVALIDATE_MEMORY", "Memory", &m.id, json!({ "extendDays": days }));
+    }
+    Ok(Json(m))
+}
+
+async fn rollback_memory(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<LifecycleActionReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let root = st.store.get_memory(&id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("memory not found"))?;
+    authorize(
+        &p,
+        Action::CurateMemory,
+        &ResourceRef {
+            org_id: root.scope.organization_id.as_deref(),
+            team_id: root.scope.team_id.as_deref(),
+            repo_id: root.scope.repo_id.as_deref(),
+            pool: Some(root.pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+
+    let rels = st.store.list_all_relations().map_err(ApiError::internal)?;
+    let affected_ids = cascade_rollback_ids(&id, &rels);
+    let reason = req.reason.as_deref().unwrap_or("cascade rollback");
+    let mut quarantined = Vec::new();
+    for mid in &affected_ids {
+        if let Ok(Some(mut m)) = st.store.get_memory(mid) {
+            if let Ok(next) = m.state.transition(LifecycleState::Quarantined) {
+                let from = m.state;
+                m.state = next;
+                m.updated_at = Utc::now();
+                let _ = st.store.upsert_memory(&m, 0.0);
+                if let Some(oid) = m.scope.organization_id.as_deref() {
+                    let _ = st.store.record_lifecycle(oid, &m.id, Some(from), next, &p.user_id, reason);
+                }
+                quarantined.push(m.id);
+            }
+        }
+    }
+    audit(&st.store, &p.user_id, root.scope.organization_id.as_deref(), "CASCADE_ROLLBACK", "Memory", &id, json!({ "quarantinedIds": quarantined, "reason": reason }));
+    Ok(Json(json!({ "rootId": id, "quarantinedIds": quarantined })))
+}
+
+async fn synthesize_skill_handler(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let m = st.store.get_memory(&id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("memory not found"))?;
+    authorize(
+        &p,
+        Action::ReadMemory,
+        &ResourceRef {
+            org_id: m.scope.organization_id.as_deref(),
+            team_id: m.scope.team_id.as_deref(),
+            repo_id: m.scope.repo_id.as_deref(),
+            pool: Some(m.pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+    let skill = synthesize_skill(&m);
+    st.store.save_skill(&skill).map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, m.scope.organization_id.as_deref(), "SYNTHESIZE_SKILL", "Skill", &skill.id, json!({ "sourceMemoryId": m.id, "slug": skill.slug }));
+    Ok((StatusCode::CREATED, Json(skill)))
+}
+
+async fn list_skills(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Query(q): Query<OrgOptQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let org_id = q.org_id.ok_or_else(|| ApiError::bad("missing orgId"))?;
+    if !p.is_platform_admin() && !p.org_ids.contains(&org_id) && !p.is_org_admin(&org_id) {
+        return Err(ApiError::forbidden("no access to org skills"));
+    }
+    Ok(Json(st.store.list_skills(&org_id).map_err(ApiError::internal)?))
+}
+
+async fn publish_skill(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut skill = st.store.get_skill(&id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("skill not found"))?;
+    let org_id = skill.organization_id.as_deref().ok_or_else(|| ApiError::bad("skill missing org"))?;
+    authorize(&p, Action::CurateMemory, &ResourceRef { org_id: Some(org_id), team_id: skill.team_id.as_deref(), pool: Some(skill.source_pool), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    skill.status = "PUBLISHED".into();
+    skill.updated_at = Utc::now();
+    st.store.save_skill(&skill).map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(org_id), "PUBLISH_SKILL", "Skill", &skill.id, json!({ "slug": skill.slug }));
+    Ok(Json(skill))
 }

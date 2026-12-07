@@ -1,6 +1,41 @@
 {
-  "version": "1.0-seed",
-  "description": "知微 Memoria Golden Benchmark v1 种子集（覆盖隐式规范、版本演进、精确排障、冲突覆盖、隔离测试、负样本拒答）",
+  "version": "1.0",
+  "description": "知微 Memoria Golden Benchmark v1（覆盖隐式规范、版本演进、精确排障、冲突覆盖、隔离测试、负样本拒答 6 大题型）",
+  "seedMemories": [
+    {
+      "key": "hikari-v3",
+      "pool": "L1-Repo",
+      "memoryType": "TROUBLESHOOTING",
+      "repoId": "github.com/acme/order-service",
+      "title": "HikariPool 连接池耗尽",
+      "problem": "高并发下 HikariPool 获取数据库连接超时",
+      "rootCause": "业务分支提前 return 未关闭连接",
+      "solution": "使用 try-with-resources 确保连接关闭，配置 leakDetectionThreshold=5000",
+      "errorCodes": ["SQLTransientConnectionException"],
+      "techStack": ["spring-boot@3"]
+    },
+    {
+      "key": "rust-borrow",
+      "pool": "L1-Personal",
+      "memoryType": "TROUBLESHOOTING",
+      "title": "Rust E0382 借用检查失败",
+      "problem": "borrow of moved value 编译报错 E0382",
+      "solution": "改用不可变引用传递或按需 Clone",
+      "errorCodes": ["E0382"],
+      "techStack": ["rust"]
+    },
+    {
+      "key": "sql-path-guard",
+      "pool": "L1-Repo",
+      "memoryType": "CONSTRAINT",
+      "repoId": "github.com/acme/order-service",
+      "title": "数据库迁移禁止直接 DROP COLUMN",
+      "problem": "灰度发布期间直接删列导致旧版本实例 SQL 报错",
+      "solution": "先发版停止读写该列，下一个版本窗口再执行 DROP COLUMN",
+      "pathGlobs": ["migrations/**"],
+      "techStack": ["postgres"]
+    }
+  ],
   "cases": [
     {
       "id": "GB-001",
@@ -16,6 +51,7 @@
       "repoId": "github.com/acme/order-service",
       "techStack": ["spring-boot@2.7"],
       "query": "HikariPool 获取数据库连接超时",
+      "expectedHitTitles": [],
       "expectedFilteredStage": "VERSION"
     },
     {
@@ -24,14 +60,32 @@
       "repoId": "github.com/acme/other-service",
       "techStack": ["spring-boot@3.2"],
       "query": "HikariPool 获取数据库连接超时",
+      "expectedHitTitles": [],
       "expectedFilteredStage": "SCOPE"
     },
     {
       "id": "GB-004",
+      "category": "implicit_convention",
+      "repoId": "github.com/acme/order-service",
+      "filePath": "migrations/004_drop_legacy.sql",
+      "techStack": ["postgres"],
+      "query": "修改表结构删除废弃字段",
+      "expectedHitTitles": ["数据库迁移禁止直接 DROP COLUMN"]
+    },
+    {
+      "id": "GB-005",
+      "category": "exact_troubleshooting",
+      "repoId": "github.com/acme/other-service",
+      "techStack": ["rust"],
+      "query": "编译报错 E0382 borrow of moved value",
+      "expectedHitTitles": ["Rust E0382 借用检查失败"]
+    },
+    {
+      "id": "GB-006",
       "category": "negative_abstention",
       "repoId": "github.com/acme/order-service",
       "techStack": ["rust"],
-      "query": "如何烹饪红烧肉",
+      "query": "今天中午吃什么红烧肉菜谱",
       "expectedHitTitles": []
     }
   ]

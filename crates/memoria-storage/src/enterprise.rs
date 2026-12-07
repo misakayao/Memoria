@@ -10,6 +10,7 @@ use memoria_core::util::new_id;
 use memoria_core::{
     EvidenceRecord, LifecycleState, MemoryRelation, MemoryUnit, Pool, RelationKind,
 };
+use memoria_distill::skill::SkillAsset;
 use memoria_embedding::{bytes_to_vec, vec_to_bytes};
 use memoria_organization::{
     authorize, Action, AuditLog, EntityStatus, Membership, MembershipStatus, Organization,
@@ -710,6 +711,141 @@ impl EnterpriseStore {
             params![rel.id, rel.from_id, rel.to_id, rel.kind.as_str(), rel.evidence_ref, rel.created_at.to_rfc3339()],
         )?;
         Ok(())
+    }
+
+    pub fn list_all_relations(&self) -> StorageResult<Vec<MemoryRelation>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, from_id, to_id, kind, evidence_ref, created_at FROM memory_relations",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, from_id, to_id, kind_s, evidence_ref, ts_s) = r?;
+            let Ok(kind) = kind_s.parse::<RelationKind>() else { continue };
+            out.push(MemoryRelation {
+                id,
+                from_id,
+                to_id,
+                kind,
+                evidence_ref,
+                created_at: parse_ts(&ts_s),
+            });
+        }
+        Ok(out)
+    }
+
+    // ==================== Phase 3: Skills & Expiration & Cross-Team Stats ====================
+
+    pub fn save_skill(&self, skill: &SkillAsset) -> StorageResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO skills (id, slug, organization_id, team_id, source_memory_id, status, body, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               body = excluded.body,
+               updated_at = excluded.updated_at",
+            params![
+                skill.id,
+                skill.slug,
+                skill.organization_id.as_deref().unwrap_or(""),
+                skill.team_id,
+                skill.source_memory_id,
+                skill.status,
+                serde_json::to_string(skill)?,
+                skill.created_at.to_rfc3339(),
+                skill.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_skill(&self, id: &str) -> StorageResult<Option<SkillAsset>> {
+        let conn = self.lock()?;
+        let body: Option<String> = conn
+            .query_row("SELECT body FROM skills WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        match body {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_skills(&self, org_id: &str) -> StorageResult<Vec<SkillAsset>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT body FROM skills WHERE organization_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![org_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn sweep_expired(&self, org_id: &str) -> StorageResult<Vec<String>> {
+        let all = self.list_memories(org_id, None, None, None)?;
+        let now = Utc::now();
+        let mut expired_ids = Vec::new();
+        for mut m in all {
+            if matches!(m.state, LifecycleState::Active | LifecycleState::Canary) && m.is_expired_at(now) {
+                if let Ok(next) = m.state.transition(LifecycleState::Expired) {
+                    let from = m.state;
+                    m.state = next;
+                    m.updated_at = now;
+                    self.upsert_memory(&m, 0.0)?;
+                    let _ = self.record_lifecycle(org_id, &m.id, Some(from), next, "system", "valid_until elapsed");
+                    expired_ids.push(m.id);
+                }
+            }
+        }
+        Ok(expired_ids)
+    }
+
+    pub fn cross_team_stats(&self, org_id: &str) -> StorageResult<serde_json::Value> {
+        let mems = self.list_memories(org_id, None, None, None)?;
+        let skills = self.list_skills(org_id)?;
+        let rels = self.list_all_relations()?;
+        let mut by_team: HashMap<String, usize> = HashMap::new();
+        let mut l3_count = 0usize;
+        let mut expired_count = 0usize;
+        let mut total_hits = 0i64;
+        for m in &mems {
+            total_hits += m.hit_count;
+            if m.pool == Pool::L3Org {
+                l3_count += 1;
+            }
+            if m.state == LifecycleState::Expired {
+                expired_count += 1;
+            }
+            if let Some(tid) = &m.scope.team_id {
+                *by_team.entry(tid.clone()).or_insert(0) += 1;
+            }
+        }
+        let derived_links = rels.iter().filter(|r| r.kind == RelationKind::DerivedFrom).count();
+        let published_skills = skills.iter().filter(|s| s.status == "PUBLISHED").count();
+        Ok(serde_json::json!({
+            "organizationId": org_id,
+            "totalSharedMemories": mems.len(),
+            "l3OrgWisdomCount": l3_count,
+            "expiredMemories": expired_count,
+            "totalHits": total_hits,
+            "memoriesByTeam": by_team,
+            "derivedLineageLinks": derived_links,
+            "totalSkills": skills.len(),
+            "publishedSkills": published_skills,
+        }))
     }
 
     // ==================== Promotions & Dual Clustering ====================
