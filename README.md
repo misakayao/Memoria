@@ -27,22 +27,26 @@ L0 工程轨迹 ──▶ Personal Memory ──▶ Repository Memory ──▶ 
 
 晋升必须同时满足：问题相似 ∧ 解法一致 ∧ 独立证据 ∧ 工程验证 ∧ 适用范围明确 ∧ 冲突检查通过 ∧ 安全检查通过。
 
-## 当前进度：Phase 0 / Phase 1（本地个人记忆闭环）
+## 当前进度：Phase 1 + Phase 2（本地个人闭环 + 团队共享与企业治理平台）
 
 | 模块 | 状态 | 说明 |
 |---|---|---|
 | `memoria-core` | ✅ | MemoryUnit、五池、可信度、生命周期状态机、约束优先级、AgentEvent |
 | `memoria-security` | ✅ | DLP 敏感信息检测与脱敏 |
-| `memoria-context` | ✅ | 终端错误/错误码提取、技术栈识别、Git 仓库标识（Tree-sitter 规划中） |
-| `memoria-embedding` | ✅ | Provider 抽象 + 轻量 Hashing Embedder（FastEmbed-rs 规划中） |
+| `memoria-context` | ✅ | 终端错误/错误码提取、技术栈识别、Git 仓库标识 |
+| `memoria-embedding` | ✅ | Provider 抽象 + 轻量 Hashing Embedder + 懒加载单并发 Worker |
 | `memoria-retrieval` | ✅ | 中英文/代码标识符分词、Exact、BM25、Dense、RRF、冲突裁决、Token Budget |
-| `memoria-storage` | ✅ | SQLite + FTS5 本地存储（L0/L1/证据/向量/晋升/Outbox） |
+| `memoria-storage` | ✅ | 本地 SQLite+FTS5 与企业多租户存储（附 PostgreSQL + pgvector + RLS 迁移脚本） |
 | `memoria-governance` | ✅ | 状态转换校验、晋升门禁、证据独立性、记忆价值 |
 | `memoria-distill` | ✅ | 会话轨迹分析（Fail→Pass）、Case/Experience、ADD/UPDATE/NOOP 去重 |
-| `memoria-daemon` | ✅ | Axum Local API（Loopback + Token + Origin/Host 校验） |
+| `memoria-organization` | ✅ | Platform → Org → Team → Repo 模型、9 角色 RBAC+ABAC、策略继承、审计 |
+| `memoria-sync` | ✅ | `PromotionPackage` 协议、问题+解法双重聚类指纹、远程联合检索客户端 |
+| `memoria-daemon` | ✅ | Axum Local API（Loopback + Token + Origin 校验）+ 远程联合检索与故障降级 |
+| `memoria-server` | ✅ | Enterprise Memory Server（JWT、组织/团队/仓库、L2/L3、Canary 灰度、审计） |
 | `memoria-cli` | ✅ | `memoria` 命令行 + Claude Code Hooks 适配器 |
-| `frontend/apps/local-console` | ✅ | React 个人记忆中心（Dashboard / 我的记忆 / 检索实验室 / 知识晋升 / 索引） |
-| Enterprise Server (L2/L3) | ⏳ Phase 2 | PostgreSQL + pgvector、组织/团队/仓库、RBAC+ABAC |
+| `frontend/apps/local-console` | ✅ | React 个人记忆中心（`/memory`） |
+| `frontend/apps/enterprise-console` | ✅ | React 企业知识治理平台（`/console`） |
+| Phase 3：跨团队泛化 & Skill 固化 | ⏳ 规划中 | L3 自动泛化、Skill / Workflow 转化、A/B 对照评测 |
 
 ## 快速开始
 
@@ -60,6 +64,15 @@ cargo build --release
     --solution "在 finally 中关闭连接" --tag spring-boot
 ./target/release/memoria search "连接池 超时"
 ./target/release/memoria console     # 打开个人记忆中心
+# 4. 启动企业服务端（Phase 2 团队共享与治理平台）
+./target/release/memoria-server --bind 127.0.0.1:8080
+# 打开 http://127.0.0.1:8080/console 进入企业知识治理平台
+
+# 5. 让本地 Daemon 接入企业服务端（启用 L1 + L2/L3 联合检索与晋升同步）
+./target/release/memoria-daemon `
+    --server-url http://127.0.0.1:8080 `
+    --server-token <JWT> `
+    --org-id <ORG_ID> --team-id <TEAM_ID>
 ```
 
 ### 接入 Claude Code（无感采集 + 自动注入）

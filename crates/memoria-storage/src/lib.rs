@@ -4,6 +4,8 @@
 //!
 //! 实现 [`memoria_retrieval::MemoryCorpus`]，确保查询阶段执行 user_id 隔离。
 
+pub mod enterprise;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

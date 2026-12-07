@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>知微 · Memoria 企业知识治理平台</title>
+  <style>
+    :root { --bg:#0d1017; --panel:#161b26; --border:#272e3f; --text:#e6e9f2; --muted:#8b93a7; --purple:#7c5cff; --blue:#2d9cdb; --green:#27ae60; --orange:#f2994a; --red:#eb5757; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif; background:var(--bg); color:var(--text); }
+    .app { display:grid; grid-template-columns:248px 1fr; min-height:100vh; }
+    aside { background:#111520; border-right:1px solid var(--border); padding:20px 14px; display:flex; flex-direction:column; gap:6px; }
+    .brand { padding:8px 10px 16px; border-bottom:1px solid var(--border); margin-bottom:10px; }
+    .brand h1 { margin:0; font-size:18px; }
+    .brand p { margin:4px 0 0; font-size:12px; color:var(--muted); }
+    nav button { width:100%; text-align:left; background:transparent; border:1px solid transparent; color:var(--text); padding:10px 12px; border-radius:8px; cursor:pointer; font-size:14px; }
+    nav button:hover { background:#1b2030; }
+    nav button.active { background:#21283d; border-color:var(--green); color:#fff; }
+    main { padding:26px 32px; max-width:1220px; width:100%; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:14px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:12px; margin-bottom:16px; }
+    .kpi { font-size:24px; font-weight:700; margin-top:6px; }
+    .muted { color:var(--muted); font-size:12px; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; margin-right:6px; }
+    .p-repo { background:rgba(45,156,219,.18); color:#7cc9f5; }
+    .p-team { background:rgba(39,174,96,.18); color:#7ee2a8; }
+    .p-org { background:rgba(242,153,74,.18); color:#f8c48d; }
+    .p-warn { background:rgba(235,87,87,.18); color:#f59b9b; }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    input, select { background:#0d1017; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font:inherit; font-size:13px; }
+    button.primary { background:var(--green); color:#fff; border:0; padding:8px 14px; border-radius:8px; cursor:pointer; font-weight:600; }
+    button.secondary { background:#232838; color:var(--text); border:1px solid var(--border); padding:7px 12px; border-radius:8px; cursor:pointer; }
+    button.danger { background:rgba(235,87,87,.15); color:#f59b9b; border:1px solid rgba(235,87,87,.35); padding:6px 10px; border-radius:6px; cursor:pointer; }
+    pre { background:#0b0d12; border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; font-size:12px; }
+    .hidden { display:none; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand">
+      <h1>知微 · 企业知识平台</h1>
+      <p>Team Knowledge &amp; Organization Wisdom</p>
+    </div>
+    <nav id="nav">
+      <button data-tab="overview" class="active">组织总览</button>
+      <button data-tab="orgs">组织 / 团队 / 仓库</button>
+      <button data-tab="knowledge">共享知识 (L2 / L3)</button>
+      <button data-tab="governance">知识治理工作台</button>
+      <button data-tab="audit">审计日志</button>
+    </nav>
+    <div style="margin-top:auto;padding-top:12px;border-top:1px solid var(--border)" class="muted">
+      一人踩坑，多人免疫；<br/>一次积累，持续复用。
+    </div>
+  </aside>
+  <main>
+    <div class="card row" style="justify-content:space-between">
+      <div class="row">
+        <span class="muted">当前组织 ID:</span>
+        <input id="org-id" placeholder="组织 ID" style="width:220px" />
+        <button class="secondary" onclick="refreshAll()">刷新</button>
+      </div>
+      <div class="row">
+        <input id="jwt" placeholder="JWT Token" style="width:240px" />
+        <button class="secondary" onclick="devLogin()">开发模式登录 (platform-admin)</button>
+      </div>
+    </div>
+
+    <section id="tab-overview">
+      <h2>企业知识复利总览</h2>
+      <div class="grid" id="kpis"></div>
+    </section>
+
+    <section id="tab-orgs" class="hidden">
+      <h2>组织、团队与仓库管理</h2>
+      <div class="card row">
+        <input id="new-org-name" placeholder="组织名称" />
+        <input id="new-org-code" placeholder="组织编码 (如 acme)" />
+        <button class="primary" onclick="createOrg()">创建组织</button>
+      </div>
+      <div class="card row">
+        <input id="new-team-name" placeholder="团队名称" />
+        <input id="new-team-code" placeholder="团队编码 (如 core)" />
+        <button class="primary" onclick="createTeam()">在当前组织创建团队</button>
+      </div>
+      <div class="card"><h3>组织列表</h3><pre id="orgs-out">[]</pre></div>
+      <div class="card"><h3>当前组织团队</h3><pre id="teams-out">[]</pre></div>
+    </section>
+
+    <section id="tab-knowledge" class="hidden">
+      <h2>共享知识（L2-Repo / L2-Team / L3-Org）</h2>
+      <div id="mem-list"></div>
+    </section>
+
+    <section id="tab-governance" class="hidden">
+      <h2>知识治理工作台（晋升审核 &amp; Canary）</h2>
+      <div id="promo-list"></div>
+    </section>
+
+    <section id="tab-audit" class="hidden">
+      <h2>全局审计日志</h2>
+      <div class="card"><pre id="audit-out">[]</pre></div>
+    </section>
+  </main>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let JWT = sessionStorage.getItem('memoria_ent_jwt') || '';
+$('jwt').value = JWT;
+async function api(path, opts = {}) {
+  JWT = $('jwt').value.trim();
+  sessionStorage.setItem('memoria_ent_jwt', JWT);
+  const res = await fetch('/api/v1' + path, {
+    ...opts,
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + JWT, ...(opts.headers || {}) }
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+async function devLogin() {
+  try {
+    const r = await fetch('/api/v1/auth/dev-token', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ userId: 'platform-admin' }) }).then(r => r.json());
+    if (r.token) { $('jwt').value = r.token; sessionStorage.setItem('memoria_ent_jwt', r.token); refreshAll(); }
+    else alert(r.error || '登录失败');
+  } catch (e) { alert(e.message); }
+}
+document.querySelectorAll('#nav button').forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll('#nav button').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
+    $('tab-' + b.dataset.tab).classList.remove('hidden');
+    refreshAll();
+  };
+});
+async function refreshAll() {
+  if (!$('jwt').value.trim()) return;
+  const oid = $('org-id').value.trim();
+  const qs = oid ? '?orgId=' + encodeURIComponent(oid) : '';
+  try {
+    const a = await api('/analytics' + qs);
+    $('kpis').innerHTML = [
+      ['组织数', a.organizations], ['团队数', a.teams], ['仓库数', a.repositories],
+      ['L2-Repo 仓库知识', a.l2RepoMemories], ['L2-Team 团队知识', a.l2TeamMemories], ['L3-Org 组织智慧', a.l3OrgMemories],
+      ['Canary 灰度中', a.canaryMemories], ['已隔离', a.quarantinedMemories], ['待审晋升', a.pendingPromotions]
+    ].map(([k,v]) => `<div class="card"><div class="muted">${k}</div><div class="kpi">${v}</div></div>`).join('');
+    const orgs = await api('/orgs');
+    $('orgs-out').textContent = JSON.stringify(orgs, null, 2);
+    if (!oid && orgs.length) $('org-id').value = orgs[0].id;
+    const curOrg = $('org-id').value.trim();
+    if (curOrg) {
+      $('teams-out').textContent = JSON.stringify(await api(`/orgs/${curOrg}/teams`), null, 2);
+      const mems = await api(`/memories?orgId=${curOrg}`);
+      $('mem-list').innerHTML = mems.map(m => `
+        <div class="card">
+          <div class="row" style="justify-content:space-between">
+            <div><span class="pill ${m.pool==='L3-Org'?'p-org':m.pool==='L2-Team'?'p-team':'p-repo'}">${m.pool}</span>
+              <span class="pill p-team">${m.state} · ${m.priority}</span><b>${m.title}</b></div>
+            <div class="row">
+              ${m.state!=='ACTIVE'?`<button class="primary" onclick="actMem('${m.id}','activate')">转正激活</button>`:''}
+              ${m.state!=='QUARANTINED'?`<button class="danger" onclick="actMem('${m.id}','quarantine')">隔离</button>`:''}
+            </div>
+          </div>
+          <div class="muted" style="margin-top:6px">${m.problem} → ${m.solution}</div>
+        </div>`).join('') || '<div class="muted">暂无共享记忆</div>';
+      const promos = await api(`/promotions?orgId=${curOrg}`);
+      $('promo-list').innerHTML = promos.map(p => `
+        <div class="card">
+          <div class="row" style="justify-content:space-between">
+            <div><span class="pill p-team">${p.sourcePool} → ${p.targetPool}</span> <b>${p.package.title}</b> <span class="muted">(${p.status})</span></div>
+            ${p.status==='PENDING'?`<div class="row"><button class="primary" onclick="reviewPromo('${p.id}','approve')">批准进入 Canary</button><button class="danger" onclick="reviewPromo('${p.id}','reject')">拒绝</button></div>`:''}
+          </div>
+          <div class="muted" style="margin-top:6px">聚类簇: ${p.clusterKey} · 贡献者: ${p.contributorHash}</div>
+        </div>`).join('') || '<div class="muted">暂无待审晋升</div>';
+      $('audit-out').textContent = JSON.stringify(await api(`/audit-logs?orgId=${curOrg}`), null, 2);
+    }
+  } catch (e) { console.error(e); }
+}
+async function createOrg() {
+  await api('/orgs', { method: 'POST', body: JSON.stringify({ name: $('new-org-name').value, code: $('new-org-code').value }) });
+  refreshAll();
+}
+async function createTeam() {
+  const oid = $('org-id').value.trim();
+  await api(`/orgs/${oid}/teams`, { method: 'POST', body: JSON.stringify({ name: $('new-team-name').value, code: $('new-team-code').value }) });
+  refreshAll();
+}
+async function actMem(id, act) {
+  await api(`/memories/${id}/${act}`, { method: 'POST', body: JSON.stringify({ reason: 'console action' }) });
+  refreshAll();
+}
+async function reviewPromo(id, act) {
+  await api(`/promotions/${id}/${act}`, { method: 'POST', body: JSON.stringify({ note: 'reviewed in console' }) });
+  refreshAll();
+}
+if (JWT) refreshAll();
+</script>
+</body>
+</html>

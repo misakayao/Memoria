@@ -1,0 +1,1167 @@
+//! 知微 Memoria Enterprise Memory Server
+//!
+//! - 组织 / 团队 / 仓库多租户模型
+//! - JWT (HS256 / OIDC-ready) 认证 + RBAC + ABAC 资源级授权
+//! - L2-Repo / L2-Team / L3-Org 共享知识存储、混合检索与 Canary 灰度
+//! - PromotionPackage 双重聚类、DLP 复检、审批与全链路审计
+
+mod jwt;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use clap::Parser;
+use memoria_core::brand;
+use memoria_core::util::new_id;
+use memoria_core::{
+    EvidenceRecord, LifecycleState, MemoryPatch, MemoryRelation, MemoryScope, MemoryType,
+    MemoryUnit, Pool, Priority, RelationKind, SourceKind, TrustLevel,
+};
+use memoria_embedding::EmbeddingWorker;
+use memoria_organization::{
+    authorize, resolve_policy, Action, AuditLog, EntityStatus, Membership, MembershipStatus,
+    Organization, PolicyDocument, Principal, Repository, ResourceGrant, ResourceRef, Role,
+    RoleBinding, ScopeKind, Team, User,
+};
+use memoria_retrieval::RetrievalEngine;
+use memoria_security::sanitize;
+use memoria_storage::enterprise::EnterpriseStore;
+use memoria_sync::{PromotionPackage, RemoteHit, RemoteRetrieveRequest, RemoteRetrieveResponse};
+use serde::Deserialize;
+use serde_json::json;
+use tower_http::services::ServeDir;
+
+const FALLBACK_CONSOLE_HTML: &str = include_str!("console_fallback.html");
+
+#[derive(Parser, Debug)]
+#[command(name = "memoria-server", about = "知微 Memoria Enterprise Memory Server")]
+struct Args {
+    #[arg(long, env = "MEMORIA_SERVER_BIND", default_value = "127.0.0.1:8080")]
+    bind: String,
+    #[arg(long, env = "MEMORIA_SERVER_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[arg(long, env = "MEMORIA_JWT_SECRET", default_value = "memoria-dev-secret-change-in-prod")]
+    jwt_secret: String,
+    /// 开启开发模式 Token 签发接口 (/api/v1/auth/dev-token)
+    #[arg(long, env = "MEMORIA_DEV_AUTH", default_value_t = true)]
+    dev_auth: bool,
+    #[arg(long, env = "MEMORIA_ENTERPRISE_CONSOLE_DIR")]
+    console_dir: Option<PathBuf>,
+}
+
+struct ServerState {
+    store: EnterpriseStore,
+    embedder: Arc<EmbeddingWorker>,
+    jwt_secret: String,
+    dev_auth: bool,
+    started_at: chrono::DateTime<Utc>,
+}
+
+struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn bad(m: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, m.into())
+    }
+    fn forbidden(m: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, m.into())
+    }
+    fn not_found(m: impl Into<String>) -> Self {
+        Self(StatusCode::NOT_FOUND, m.into())
+    }
+    fn internal(e: impl std::fmt::Display) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MemoriaServer")
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "memoria_server=info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    std::fs::create_dir_all(&data_dir)?;
+    let store = EnterpriseStore::open(data_dir.join("enterprise-memory.db"))?;
+    bootstrap_platform_admin(&store)?;
+
+    let state = Arc::new(ServerState {
+        store,
+        embedder: Arc::new(EmbeddingWorker::builtin(true)),
+        jwt_secret: args.jwt_secret,
+        dev_auth: args.dev_auth,
+        started_at: Utc::now(),
+    });
+
+    let app = build_router(state, args.console_dir);
+    let addr: SocketAddr = args.bind.parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(
+        "{} ({}) Enterprise Server listening on http://{}",
+        brand::PRODUCT_NAME_ZH,
+        brand::PRODUCT_NAME_EN,
+        addr
+    );
+    tracing::info!("Enterprise Console: http://{}/console", addr);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn bootstrap_platform_admin(store: &EnterpriseStore) -> anyhow::Result<()> {
+    let now = Utc::now();
+    store.upsert_user(&User {
+        id: "platform-admin".into(),
+        email: "admin@memoria.local".into(),
+        display_name: "Platform Admin".into(),
+        status: EntityStatus::Active,
+        created_at: now,
+    })?;
+    store.add_role_binding(&RoleBinding {
+        id: "rb-platform-admin".into(),
+        user_id: "platform-admin".into(),
+        role: Role::PlatformAdmin,
+        scope_kind: ScopeKind::Platform,
+        scope_id: "*".into(),
+        created_at: now,
+    })?;
+    Ok(())
+}
+
+fn build_router(state: Arc<ServerState>, console_dir: Option<PathBuf>) -> Router {
+    let protected = Router::new()
+        // 组织管理
+        .route("/orgs", get(list_orgs).post(create_org))
+        .route("/orgs/{org_id}", get(get_org).patch(patch_org))
+        .route("/orgs/{org_id}/teams", get(list_teams).post(create_team))
+        .route("/orgs/{org_id}/members", get(list_org_members).post(add_org_member))
+        .route("/orgs/{org_id}/policies", get(get_org_policy).put(put_org_policy))
+        // 团队与仓库
+        .route("/teams/{team_id}", get(get_team))
+        .route("/teams/{team_id}/members", get(list_team_members).post(add_team_member))
+        .route("/teams/{team_id}/repos", get(list_team_repos).post(create_repo))
+        .route("/repos/{repo_id}", get(get_repo))
+        .route("/repos/{repo_id}/grants", post(grant_repo_access))
+        // 知识管理与生命周期
+        .route("/memories", get(list_memories).post(create_memory))
+        .route("/memories/{id}", get(get_memory).patch(patch_memory))
+        .route("/memories/{id}/quarantine", post(quarantine_memory))
+        .route("/memories/{id}/activate", post(activate_memory))
+        .route("/memories/{id}/supersede", post(supersede_memory))
+        // 晋升与治理
+        .route("/promotions", get(list_promotions).post(submit_promotion))
+        .route("/promotions/{id}/approve", post(approve_promotion))
+        .route("/promotions/{id}/reject", post(reject_promotion))
+        // 混合检索、统计与审计
+        .route("/retrieve", post(retrieve_memories))
+        .route("/analytics", get(get_analytics))
+        .route("/audit-logs", get(list_audit_logs))
+        .route_layer(middleware::from_fn_with_state(state.clone(), jwt_auth));
+
+    let console_dist = console_dir.or_else(|| {
+        let p = PathBuf::from("frontend/apps/enterprise-console/dist");
+        p.join("index.html").is_file().then_some(p)
+    });
+
+    let mut app = Router::new()
+        .route("/health", get(health))
+        .route("/api/v1/auth/dev-token", post(issue_dev_token))
+        .nest("/api/v1", protected)
+        .with_state(state);
+
+    if let Some(dir) = console_dist {
+        app = app.nest_service("/console", ServeDir::new(dir));
+    } else {
+        app = app.route("/console", get(|| async { Html(FALLBACK_CONSOLE_HTML) }));
+    }
+    app
+}
+
+/// JWT 认证中间件：解析 `sub` 并加载 `Principal` 注入 Request Extensions。
+async fn jwt_auth(
+    State(st): State<Arc<ServerState>>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let claims = jwt::verify_hs256(token, &st.jwt_secret).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let principal = st
+        .store
+        .load_principal(&claims.sub)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    req.extensions_mut().insert(principal);
+    Ok(next.run(req).await)
+}
+
+async fn health(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "service": "memoria-server",
+        "product": brand::PRODUCT_NAME_ZH,
+        "version": brand::VERSION,
+        "startedAt": st.started_at,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DevTokenReq {
+    user_id: String,
+    email: Option<String>,
+}
+
+async fn issue_dev_token(
+    State(st): State<Arc<ServerState>>,
+    Json(req): Json<DevTokenReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !st.dev_auth {
+        return Err(ApiError::forbidden("dev-token endpoint disabled"));
+    }
+    let now = Utc::now().timestamp();
+    let claims = jwt::Claims {
+        sub: req.user_id.clone(),
+        email: req.email,
+        iat: now,
+        exp: now + 86_400 * 7,
+    };
+    let token = jwt::sign_hs256(&claims, &st.jwt_secret).map_err(ApiError::internal)?;
+    Ok(Json(json!({ "token": token, "userId": req.user_id })))
+}
+
+fn audit(
+    store: &EnterpriseStore,
+    actor: &str,
+    org_id: Option<&str>,
+    action: &str,
+    resource_type: &str,
+    resource_id: &str,
+    detail: serde_json::Value,
+) {
+    let _ = store.record_audit(&AuditLog {
+        id: new_id(),
+        actor_user_id: actor.to_string(),
+        organization_id: org_id.map(|s| s.to_string()),
+        action: action.to_string(),
+        resource_type: resource_type.to_string(),
+        resource_id: resource_id.to_string(),
+        detail,
+        created_at: Utc::now(),
+    });
+}
+
+// ==================== Organizations ====================
+
+async fn list_orgs(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+) -> Result<impl IntoResponse, ApiError> {
+    let all = st.store.list_orgs().map_err(ApiError::internal)?;
+    let visible: Vec<Organization> = if p.is_platform_admin() {
+        all
+    } else {
+        all.into_iter()
+            .filter(|o| p.org_ids.contains(&o.id) || p.is_org_admin(&o.id))
+            .collect()
+    };
+    Ok(Json(visible))
+}
+
+#[derive(Deserialize)]
+struct CreateOrgReq {
+    name: String,
+    code: String,
+}
+
+async fn create_org(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Json(req): Json<CreateOrgReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize(&p, Action::ManagePlatform, &ResourceRef::default()).map_err(ApiError::forbidden)?;
+    let org = Organization {
+        id: new_id(),
+        name: req.name.trim().to_string(),
+        code: req.code.trim().to_lowercase(),
+        status: EntityStatus::Active,
+        created_at: Utc::now(),
+    };
+    st.store.create_org(&org).map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(&org.id), "CREATE_ORG", "Organization", &org.id, json!({ "code": org.code }));
+    Ok((StatusCode::CREATED, Json(org)))
+}
+
+async fn get_org(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !p.is_platform_admin() && !p.org_ids.contains(&org_id) && !p.is_org_admin(&org_id) {
+        return Err(ApiError::forbidden("no access to organization"));
+    }
+    let org = st
+        .store
+        .get_org(&org_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("organization not found"))?;
+    Ok(Json(org))
+}
+
+#[derive(Deserialize)]
+struct PatchOrgReq {
+    name: Option<String>,
+    status: Option<EntityStatus>,
+}
+
+async fn patch_org(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+    Json(req): Json<PatchOrgReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize(&p, Action::ManageOrg, &ResourceRef { org_id: Some(&org_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    let org = st
+        .store
+        .update_org(&org_id, req.name.as_deref(), req.status)
+        .map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(&org_id), "UPDATE_ORG", "Organization", &org_id, json!({ "name": org.name }));
+    Ok(Json(org))
+}
+
+// ==================== Teams, Members, Repos, Policies ====================
+
+async fn list_teams(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !p.is_platform_admin() && !p.org_ids.contains(&org_id) && !p.is_org_admin(&org_id) {
+        return Err(ApiError::forbidden("not a member of org"));
+    }
+    Ok(Json(st.store.list_teams(&org_id).map_err(ApiError::internal)?))
+}
+
+#[derive(Deserialize)]
+struct CreateTeamReq {
+    name: String,
+    code: String,
+}
+
+async fn create_team(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+    Json(req): Json<CreateTeamReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize(&p, Action::ManageOrg, &ResourceRef { org_id: Some(&org_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    let team = Team {
+        id: new_id(),
+        organization_id: org_id.clone(),
+        name: req.name.trim().to_string(),
+        code: req.code.trim().to_lowercase(),
+        status: EntityStatus::Active,
+        created_at: Utc::now(),
+    };
+    st.store.create_team(&team).map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(&org_id), "CREATE_TEAM", "Team", &team.id, json!({ "code": team.code }));
+    Ok((StatusCode::CREATED, Json(team)))
+}
+
+async fn get_team(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(team_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let team = st
+        .store
+        .get_team(&team_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("team not found"))?;
+    if !p.is_platform_admin() && !p.org_ids.contains(&team.organization_id) && !p.is_org_admin(&team.organization_id) {
+        return Err(ApiError::forbidden("no access to team"));
+    }
+    Ok(Json(team))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddMemberReq {
+    user_id: String,
+    email: Option<String>,
+    display_name: Option<String>,
+    role: Option<Role>,
+}
+
+async fn list_org_members(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize(&p, Action::ManageOrg, &ResourceRef { org_id: Some(&org_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    Ok(Json(st.store.list_members(&org_id, None).map_err(ApiError::internal)?))
+}
+
+async fn add_org_member(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+    Json(req): Json<AddMemberReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize(&p, Action::ManageOrg, &ResourceRef { org_id: Some(&org_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    let now = Utc::now();
+    st.store
+        .upsert_user(&User {
+            id: req.user_id.clone(),
+            email: req.email.unwrap_or_else(|| format!("{}@memoria.local", req.user_id)),
+            display_name: req.display_name.unwrap_or_else(|| req.user_id.clone()),
+            status: EntityStatus::Active,
+            created_at: now,
+        })
+        .map_err(ApiError::internal)?;
+    let m = Membership {
+        id: new_id(),
+        user_id: req.user_id.clone(),
+        organization_id: org_id.clone(),
+        team_id: None,
+        status: MembershipStatus::Active,
+        created_at: now,
+    };
+    st.store.add_membership(&m).map_err(ApiError::internal)?;
+    if let Some(role) = req.role {
+        st.store
+            .add_role_binding(&RoleBinding {
+                id: new_id(),
+                user_id: req.user_id.clone(),
+                role,
+                scope_kind: ScopeKind::Organization,
+                scope_id: org_id.clone(),
+                created_at: now,
+            })
+            .map_err(ApiError::internal)?;
+    }
+    audit(&st.store, &p.user_id, Some(&org_id), "ADD_ORG_MEMBER", "Membership", &m.id, json!({ "userId": m.user_id, "role": req.role }));
+    Ok((StatusCode::CREATED, Json(m)))
+}
+
+async fn list_team_members(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(team_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let team = st.store.get_team(&team_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("team not found"))?;
+    authorize(&p, Action::ManageTeam, &ResourceRef { org_id: Some(&team.organization_id), team_id: Some(&team_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    Ok(Json(st.store.list_members(&team.organization_id, Some(&team_id)).map_err(ApiError::internal)?))
+}
+
+async fn add_team_member(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(team_id): Path<String>,
+    Json(req): Json<AddMemberReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let team = st.store.get_team(&team_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("team not found"))?;
+    authorize(&p, Action::ManageTeam, &ResourceRef { org_id: Some(&team.organization_id), team_id: Some(&team_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    let now = Utc::now();
+    st.store
+        .upsert_user(&User {
+            id: req.user_id.clone(),
+            email: req.email.unwrap_or_else(|| format!("{}@memoria.local", req.user_id)),
+            display_name: req.display_name.unwrap_or_else(|| req.user_id.clone()),
+            status: EntityStatus::Active,
+            created_at: now,
+        })
+        .map_err(ApiError::internal)?;
+    let m = Membership {
+        id: new_id(),
+        user_id: req.user_id.clone(),
+        organization_id: team.organization_id.clone(),
+        team_id: Some(team_id.clone()),
+        status: MembershipStatus::Active,
+        created_at: now,
+    };
+    st.store.add_membership(&m).map_err(ApiError::internal)?;
+    if let Some(role) = req.role {
+        st.store
+            .add_role_binding(&RoleBinding {
+                id: new_id(),
+                user_id: req.user_id.clone(),
+                role,
+                scope_kind: ScopeKind::Team,
+                scope_id: team_id.clone(),
+                created_at: now,
+            })
+            .map_err(ApiError::internal)?;
+    }
+    audit(&st.store, &p.user_id, Some(&team.organization_id), "ADD_TEAM_MEMBER", "Membership", &m.id, json!({ "teamId": team_id, "userId": m.user_id }));
+    Ok((StatusCode::CREATED, Json(m)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateRepoReq {
+    name: String,
+    external_repo_id: Option<String>,
+}
+
+async fn list_team_repos(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(team_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let team = st.store.get_team(&team_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("team not found"))?;
+    if !p.is_platform_admin() && !p.org_ids.contains(&team.organization_id) && !p.is_org_admin(&team.organization_id) {
+        return Err(ApiError::forbidden("no access"));
+    }
+    Ok(Json(st.store.list_repos(&team_id).map_err(ApiError::internal)?))
+}
+
+async fn create_repo(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(team_id): Path<String>,
+    Json(req): Json<CreateRepoReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let team = st.store.get_team(&team_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("team not found"))?;
+    authorize(&p, Action::ManageTeam, &ResourceRef { org_id: Some(&team.organization_id), team_id: Some(&team_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    let repo = Repository {
+        id: new_id(),
+        organization_id: team.organization_id.clone(),
+        owner_team_id: team_id,
+        name: req.name.trim().to_string(),
+        external_repo_id: req.external_repo_id,
+        status: EntityStatus::Active,
+        created_at: Utc::now(),
+    };
+    st.store.create_repo(&repo).map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(&repo.organization_id), "CREATE_REPO", "Repository", &repo.id, json!({ "name": repo.name }));
+    Ok((StatusCode::CREATED, Json(repo)))
+}
+
+async fn get_repo(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(repo_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = st.store.get_repo(&repo_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("repo not found"))?;
+    if !p.is_platform_admin() && !p.is_org_admin(&repo.organization_id) && !p.can_access_repo(Some(&repo.owner_team_id), &repo.id) {
+        return Err(ApiError::forbidden("no access to repository"));
+    }
+    Ok(Json(repo))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GrantRepoReq {
+    grantee_team_id: String,
+    permission: Option<String>,
+}
+
+async fn grant_repo_access(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(repo_id): Path<String>,
+    Json(req): Json<GrantRepoReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = st.store.get_repo(&repo_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("repo not found"))?;
+    authorize(
+        &p,
+        Action::ManageRepo,
+        &ResourceRef {
+            org_id: Some(&repo.organization_id),
+            team_id: Some(&repo.owner_team_id),
+            repo_id: Some(&repo.id),
+            pool: None,
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+    let grant = ResourceGrant {
+        id: new_id(),
+        repo_id: repo.id.clone(),
+        grantee_team_id: req.grantee_team_id,
+        permission: req.permission.unwrap_or_else(|| "READ".into()),
+        created_at: Utc::now(),
+    };
+    st.store.add_resource_grant(&grant).map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(&repo.organization_id), "GRANT_REPO", "ResourceGrant", &grant.id, json!({ "repoId": repo.id, "granteeTeamId": grant.grantee_team_id }));
+    Ok((StatusCode::CREATED, Json(grant)))
+}
+
+async fn get_org_policy(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize(&p, Action::ManageOrg, &ResourceRef { org_id: Some(&org_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    let doc = st.store.get_policy(ScopeKind::Organization, &org_id).map_err(ApiError::internal)?;
+    let effective = resolve_policy(&doc.clone().into_iter().collect::<Vec<_>>());
+    Ok(Json(json!({ "policy": doc, "effective": effective })))
+}
+
+async fn put_org_policy(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(org_id): Path<String>,
+    Json(mut doc): Json<PolicyDocument>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize(&p, Action::ManageOrg, &ResourceRef { org_id: Some(&org_id), ..Default::default() })
+        .map_err(ApiError::forbidden)?;
+    doc.scope_kind = ScopeKind::Organization;
+    doc.scope_id = org_id.clone();
+    doc.updated_at = Utc::now();
+    if doc.id.is_empty() {
+        doc.id = new_id();
+    }
+    st.store.upsert_policy(&doc).map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(&org_id), "UPDATE_POLICY", "Policy", &doc.id, json!({ "version": doc.version }));
+    Ok(Json(doc))
+}
+
+// ==================== Shared Memories & Lifecycle ====================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryQuery {
+    org_id: String,
+    pool: Option<String>,
+    team_id: Option<String>,
+    repo_id: Option<String>,
+}
+
+async fn list_memories(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Query(q): Query<MemoryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pool = q.pool.as_deref().and_then(|s| s.parse().ok());
+    let all = st
+        .store
+        .list_memories(&q.org_id, pool, q.team_id.as_deref(), q.repo_id.as_deref())
+        .map_err(ApiError::internal)?;
+    let visible: Vec<MemoryUnit> = all
+        .into_iter()
+        .filter(|m| {
+            authorize(
+                &p,
+                Action::ReadMemory,
+                &ResourceRef {
+                    org_id: m.scope.organization_id.as_deref(),
+                    team_id: m.scope.team_id.as_deref(),
+                    repo_id: m.scope.repo_id.as_deref(),
+                    pool: Some(m.pool),
+                },
+            )
+            .is_ok()
+        })
+        .collect();
+    Ok(Json(visible))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateSharedMemoryReq {
+    organization_id: String,
+    team_id: Option<String>,
+    repo_id: Option<String>,
+    pool: Pool,
+    memory_type: MemoryType,
+    title: String,
+    problem: String,
+    root_cause: Option<String>,
+    solution: String,
+    anti_pattern: Option<String>,
+    #[serde(default)]
+    applicability: Vec<String>,
+    #[serde(default)]
+    tech_stack: Vec<String>,
+    #[serde(default)]
+    error_codes: Vec<String>,
+    priority: Option<Priority>,
+    trust: Option<TrustLevel>,
+    state: Option<LifecycleState>,
+}
+
+async fn create_memory(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Json(req): Json<CreateSharedMemoryReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    if req.pool.is_local() {
+        return Err(ApiError::bad("enterprise server only accepts L2/L3 pools"));
+    }
+    authorize(
+        &p,
+        Action::WriteMemory,
+        &ResourceRef {
+            org_id: Some(&req.organization_id),
+            team_id: req.team_id.as_deref(),
+            repo_id: req.repo_id.as_deref(),
+            pool: Some(req.pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+    let now = Utc::now();
+    let mut m = MemoryUnit {
+        id: new_id(),
+        pool: req.pool,
+        memory_type: req.memory_type,
+        title: req.title.trim().to_string(),
+        problem: req.problem.trim().to_string(),
+        root_cause: req.root_cause,
+        solution: req.solution.trim().to_string(),
+        anti_pattern: req.anti_pattern,
+        applicability: req.applicability,
+        limitations: Vec::new(),
+        tags: Vec::new(),
+        scope: MemoryScope {
+            user_id: p.user_id.clone(),
+            repo_id: req.repo_id,
+            team_id: req.team_id,
+            organization_id: Some(req.organization_id.clone()),
+            path_globs: Vec::new(),
+            symbols: Vec::new(),
+            error_codes: req.error_codes,
+            tech_stack: req.tech_stack,
+        },
+        trust: req.trust.unwrap_or(TrustLevel::Verified),
+        state: req.state.unwrap_or(LifecycleState::Canary),
+        priority: req
+            .priority
+            .unwrap_or_else(|| req.memory_type.default_priority(req.pool)),
+        source_kind: SourceKind::Manual,
+        version: 1,
+        content_hash: String::new(),
+        evidence_refs: Vec::new(),
+        hit_count: 0,
+        positive_feedback: 0,
+        negative_feedback: 0,
+        promotable: true,
+        created_at: now,
+        updated_at: now,
+        last_hit_at: None,
+        valid_until: None,
+    };
+    m.recompute_hash();
+    m.validate().map_err(|e| ApiError::bad(e.to_string()))?;
+    st.store.upsert_memory(&m, 0.15).map_err(ApiError::internal)?;
+    index_enterprise_vector(&st, &m);
+    let _ = st.store.record_lifecycle(&req.organization_id, &m.id, None, m.state, &p.user_id, "created");
+    audit(&st.store, &p.user_id, Some(&req.organization_id), "CREATE_MEMORY", "Memory", &m.id, json!({ "pool": m.pool }));
+    Ok((StatusCode::CREATED, Json(m)))
+}
+
+async fn get_memory(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let m = st.store.get_memory(&id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("memory not found"))?;
+    authorize(
+        &p,
+        Action::ReadMemory,
+        &ResourceRef {
+            org_id: m.scope.organization_id.as_deref(),
+            team_id: m.scope.team_id.as_deref(),
+            repo_id: m.scope.repo_id.as_deref(),
+            pool: Some(m.pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+    Ok(Json(m))
+}
+
+async fn patch_memory(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+    Json(patch): Json<MemoryPatch>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut m = st.store.get_memory(&id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("memory not found"))?;
+    authorize(
+        &p,
+        Action::WriteMemory,
+        &ResourceRef {
+            org_id: m.scope.organization_id.as_deref(),
+            team_id: m.scope.team_id.as_deref(),
+            repo_id: m.scope.repo_id.as_deref(),
+            pool: Some(m.pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+    let changed = m.apply_patch(patch).map_err(|e| ApiError::bad(e.to_string()))?;
+    st.store.upsert_memory(&m, 1.0).map_err(ApiError::internal)?;
+    if changed {
+        index_enterprise_vector(&st, &m);
+    }
+    audit(&st.store, &p.user_id, m.scope.organization_id.as_deref(), "UPDATE_MEMORY", "Memory", &m.id, json!({ "version": m.version }));
+    Ok(Json(m))
+}
+
+#[derive(Deserialize, Default)]
+struct LifecycleActionReq {
+    reason: Option<String>,
+    new_memory_id: Option<String>,
+}
+
+async fn quarantine_memory(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<LifecycleActionReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    transition_memory(&st, &p, &id, LifecycleState::Quarantined, req.reason.as_deref().unwrap_or("quarantined"))
+}
+
+async fn activate_memory(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<LifecycleActionReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    transition_memory(&st, &p, &id, LifecycleState::Active, req.reason.as_deref().unwrap_or("activated"))
+}
+
+async fn supersede_memory(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<LifecycleActionReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    if let Some(newer) = &req.new_memory_id {
+        let _ = st.store.add_relation(&MemoryRelation {
+            id: new_id(),
+            from_id: newer.clone(),
+            to_id: id.clone(),
+            kind: RelationKind::Supersedes,
+            evidence_ref: req.reason.clone(),
+            created_at: Utc::now(),
+        });
+    }
+    transition_memory(&st, &p, &id, LifecycleState::Superseded, req.reason.as_deref().unwrap_or("superseded"))
+}
+
+fn transition_memory(
+    st: &ServerState,
+    p: &Principal,
+    id: &str,
+    target: LifecycleState,
+    reason: &str,
+) -> Result<Json<MemoryUnit>, ApiError> {
+    let mut m = st.store.get_memory(id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("memory not found"))?;
+    authorize(
+        p,
+        Action::CurateMemory,
+        &ResourceRef {
+            org_id: m.scope.organization_id.as_deref(),
+            team_id: m.scope.team_id.as_deref(),
+            repo_id: m.scope.repo_id.as_deref(),
+            pool: Some(m.pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+    let from = m.state;
+    m.state = from.transition(target).map_err(|e| ApiError::bad(e.to_string()))?;
+    m.updated_at = Utc::now();
+    let ratio = if m.state == LifecycleState::Active { 1.0 } else { 0.15 };
+    st.store.upsert_memory(&m, ratio).map_err(ApiError::internal)?;
+    if let Some(oid) = m.scope.organization_id.as_deref() {
+        let _ = st.store.record_lifecycle(oid, &m.id, Some(from), m.state, &p.user_id, reason);
+        audit(&st.store, &p.user_id, Some(oid), "LIFECYCLE_TRANSITION", "Memory", &m.id, json!({ "from": from, "to": m.state, "reason": reason }));
+    }
+    Ok(Json(m))
+}
+
+// ==================== Promotions & Consensus Clustering ====================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromoQuery {
+    org_id: String,
+    status: Option<String>,
+}
+
+async fn list_promotions(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Query(q): Query<PromoQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !p.is_platform_admin() && !p.org_ids.contains(&q.org_id) && !p.is_org_admin(&q.org_id) {
+        return Err(ApiError::forbidden("no access to org promotions"));
+    }
+    Ok(Json(st.store.list_promotions(&q.org_id, q.status.as_deref()).map_err(ApiError::internal)?))
+}
+
+async fn submit_promotion(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Json(mut pkg): Json<PromotionPackage>,
+) -> Result<impl IntoResponse, ApiError> {
+    if pkg.memory_type == MemoryType::Preference {
+        return Err(ApiError::bad("PREFERENCE is never promotable"));
+    }
+    if pkg.target_pool.is_local() {
+        return Err(ApiError::bad("target pool must be L2/L3"));
+    }
+    authorize(
+        &p,
+        Action::SubmitPromotion,
+        &ResourceRef {
+            org_id: Some(&pkg.organization_id),
+            team_id: pkg.team_id.as_deref(),
+            repo_id: pkg.repo_id.as_deref(),
+            pool: Some(pkg.target_pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+
+    // 服务端 DLP 二次纵深脱敏
+    pkg.title = sanitize(&pkg.title).0;
+    pkg.problem = sanitize(&pkg.problem).0;
+    pkg.solution = sanitize(&pkg.solution).0;
+    pkg.root_cause = pkg.root_cause.as_deref().map(|s| sanitize(s).0);
+    pkg.anti_pattern = pkg.anti_pattern.as_deref().map(|s| sanitize(s).0);
+
+    let (rec, cluster) = st.store.submit_promotion(&pkg).map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(&pkg.organization_id), "SUBMIT_PROMOTION", "Promotion", &rec.id, json!({ "cluster": cluster }));
+    Ok((StatusCode::CREATED, Json(json!({ "promotion": rec, "cluster": cluster }))))
+}
+
+#[derive(Deserialize, Default)]
+struct ReviewReq {
+    note: Option<String>,
+    canary_ratio: Option<f64>,
+}
+
+async fn approve_promotion(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<ReviewReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let rec = st.store.get_promotion(&id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("promotion not found"))?;
+    authorize(
+        &p,
+        Action::ApprovePromotion,
+        &ResourceRef {
+            org_id: Some(&rec.organization_id),
+            team_id: rec.team_id.as_deref(),
+            repo_id: rec.repo_id.as_deref(),
+            pool: Some(rec.target_pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+
+    let pkg = &rec.package;
+    let now = Utc::now();
+    // 新晋升知识默认进入 CANARY 灰度（设计文档 7.6）
+    let mut mem = MemoryUnit {
+        id: new_id(),
+        pool: rec.target_pool,
+        memory_type: pkg.memory_type,
+        title: pkg.title.clone(),
+        problem: pkg.problem.clone(),
+        root_cause: pkg.root_cause.clone(),
+        solution: pkg.solution.clone(),
+        anti_pattern: pkg.anti_pattern.clone(),
+        applicability: pkg.applicability.clone(),
+        limitations: pkg.limitations.clone(),
+        tags: pkg.tags.clone(),
+        scope: MemoryScope {
+            user_id: p.user_id.clone(),
+            repo_id: rec.repo_id.clone(),
+            team_id: rec.team_id.clone(),
+            organization_id: Some(rec.organization_id.clone()),
+            path_globs: pkg.path_globs.clone(),
+            symbols: pkg.symbols.clone(),
+            error_codes: pkg.error_codes.clone(),
+            tech_stack: pkg.tech_stack.clone(),
+        },
+        trust: TrustLevel::Verified,
+        state: LifecycleState::Canary,
+        priority: pkg.memory_type.default_priority(rec.target_pool),
+        source_kind: SourceKind::Experience,
+        version: 1,
+        content_hash: String::new(),
+        evidence_refs: Vec::new(),
+        hit_count: 0,
+        positive_feedback: 0,
+        negative_feedback: 0,
+        promotable: true,
+        created_at: now,
+        updated_at: now,
+        last_hit_at: None,
+        valid_until: None,
+    };
+    mem.recompute_hash();
+    let ratio = req.canary_ratio.unwrap_or(0.15).clamp(0.05, 1.0);
+    st.store.upsert_memory(&mem, ratio).map_err(ApiError::internal)?;
+    index_enterprise_vector(&st, &mem);
+
+    for ev in &pkg.evidences {
+        let _ = st.store.add_evidence(&EvidenceRecord {
+            id: new_id(),
+            memory_id: mem.id.clone(),
+            organization_id: Some(rec.organization_id.clone()),
+            team_id: rec.team_id.clone(),
+            repo_id: rec.repo_id.clone(),
+            contributor_hash: pkg.contributor_hash.clone(),
+            task_id: ev.task_id.clone(),
+            source_type: ev.source_type,
+            source_id: ev.source_id.clone(),
+            source_version: None,
+            independence_key: ev.independence_key.clone(),
+            verification_status: ev.verification_status,
+            summary: ev.summary.clone(),
+            verified_at: Some(now),
+            created_at: now,
+        });
+    }
+
+    st.store
+        .update_promotion_status(&id, "APPROVED", Some(&mem.id), &p.user_id, req.note.as_deref())
+        .map_err(ApiError::internal)?;
+    let _ = st.store.record_lifecycle(&rec.organization_id, &mem.id, None, LifecycleState::Canary, &p.user_id, "approved from promotion");
+    audit(&st.store, &p.user_id, Some(&rec.organization_id), "APPROVE_PROMOTION", "Promotion", &id, json!({ "memoryId": mem.id, "canaryRatio": ratio }));
+
+    Ok(Json(json!({ "approved": true, "memory": mem })))
+}
+
+async fn reject_promotion(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<ReviewReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let rec = st.store.get_promotion(&id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::not_found("promotion not found"))?;
+    authorize(
+        &p,
+        Action::ApprovePromotion,
+        &ResourceRef {
+            org_id: Some(&rec.organization_id),
+            team_id: rec.team_id.as_deref(),
+            repo_id: rec.repo_id.as_deref(),
+            pool: Some(rec.target_pool),
+        },
+    )
+    .map_err(ApiError::forbidden)?;
+    st.store
+        .update_promotion_status(&id, "REJECTED", None, &p.user_id, req.note.as_deref())
+        .map_err(ApiError::internal)?;
+    audit(&st.store, &p.user_id, Some(&rec.organization_id), "REJECT_PROMOTION", "Promotion", &id, json!({ "note": req.note }));
+    Ok(Json(json!({ "rejected": true })))
+}
+
+// ==================== Enterprise Retrieval, Analytics, Audit ====================
+
+async fn retrieve_memories(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Json(req): Json<RemoteRetrieveRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !p.is_platform_admin() && !p.org_ids.contains(&req.organization_id) && !p.is_org_admin(&req.organization_id) {
+        return Err(ApiError::forbidden("not a member of organization"));
+    }
+    let corpus = st.store.corpus_for(&req.organization_id, &p);
+    let engine = RetrievalEngine::new(&corpus, Some(st.embedder.as_ref()));
+    let res = engine.retrieve(&p.user_id, &req.context).map_err(ApiError::internal)?;
+    let _ = st.store.log_retrieval_stat(
+        &res.trace_id,
+        &req.organization_id,
+        req.team_id.as_deref(),
+        req.context.repo_id.as_deref(),
+        res.items.len(),
+        res.latency_ms,
+    );
+    let hits: Vec<RemoteHit> = res
+        .items
+        .into_iter()
+        .map(|i| RemoteHit {
+            memory: i.memory,
+            score: i.score,
+            reasons: i.reasons,
+        })
+        .collect();
+    Ok(Json(RemoteRetrieveResponse {
+        trace_id: res.trace_id,
+        hits,
+        latency_ms: res.latency_ms,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct OrgOptQuery {
+    org_id: Option<String>,
+}
+
+async fn get_analytics(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Query(q): Query<OrgOptQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if let Some(oid) = q.org_id.as_deref() {
+        if !p.is_platform_admin() && !p.org_ids.contains(oid) && !p.is_org_admin(oid) {
+            return Err(ApiError::forbidden("no access to org analytics"));
+        }
+    } else if !p.is_platform_admin() {
+        return Err(ApiError::forbidden("global analytics requires PLATFORM_ADMIN"));
+    }
+    Ok(Json(st.store.analytics(q.org_id.as_deref()).map_err(ApiError::internal)?))
+}
+
+async fn list_audit_logs(
+    State(st): State<Arc<ServerState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Query(q): Query<OrgOptQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if let Some(oid) = q.org_id.as_deref() {
+        authorize(&p, Action::ViewAudit, &ResourceRef { org_id: Some(oid), ..Default::default() })
+            .map_err(ApiError::forbidden)?;
+    } else {
+        authorize(&p, Action::ManagePlatform, &ResourceRef::default()).map_err(ApiError::forbidden)?;
+    }
+    Ok(Json(st.store.list_audit_logs(q.org_id.as_deref(), 200).map_err(ApiError::internal)?))
+}
+
+fn index_enterprise_vector(st: &ServerState, m: &MemoryUnit) {
+    if let Some(oid) = m.scope.organization_id.as_deref() {
+        if let Ok(v) = st.embedder.embed_one(&m.canonical_text()) {
+            let ns = st.embedder.info().namespace();
+            let _ = st.store.upsert_vector(oid, &m.id, &ns, &v);
+        }
+    }
+}

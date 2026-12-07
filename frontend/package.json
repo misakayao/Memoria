@@ -5,7 +5,8 @@
     "apps/*"
   ],
   "scripts": {
-    "dev": "npm --workspace=apps/local-console run dev",
-    "build": "npm --workspace=apps/local-console run build"
+    "dev:local": "npm --workspace=apps/local-console run dev",
+    "dev:enterprise": "npm --workspace=apps/enterprise-console run dev",
+    "build": "npm --workspace=apps/local-console run build && npm --workspace=apps/enterprise-console run build"
   }
 }

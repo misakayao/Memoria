@@ -32,6 +32,9 @@ use memoria_governance::{evaluate_promotion, PromotionPolicy, PromotionStage};
 use memoria_retrieval::{RetrievalContext, RetrievalEngine};
 use memoria_security::sanitize;
 use memoria_storage::{LocalStore, MemoryFilter, PromotionRecord};
+use memoria_sync::{
+    cluster_fingerprint, PromotionPackage, RemoteClient, RemoteRetrieveRequest, SanitizedEvidence,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -61,12 +64,27 @@ struct Args {
     /// React 构建产物目录（frontend/apps/local-console/dist）
     #[arg(long, env = "MEMORIA_CONSOLE_DIR")]
     console_dir: Option<PathBuf>,
+    /// 企业服务端地址（可选，配置后启用 L2/L3 联合检索与晋升同步）
+    #[arg(long, env = "MEMORIA_SERVER_URL")]
+    server_url: Option<String>,
+    /// 企业服务端 JWT
+    #[arg(long, env = "MEMORIA_SERVER_TOKEN")]
+    server_token: Option<String>,
+    /// 默认所属组织 ID
+    #[arg(long, env = "MEMORIA_ORG_ID")]
+    org_id: Option<String>,
+    /// 默认所属团队 ID
+    #[arg(long, env = "MEMORIA_TEAM_ID")]
+    team_id: Option<String>,
 }
 
 struct AppState {
     store: LocalStore,
     embedder: Arc<EmbeddingWorker>,
     extractor: RuleExtractor,
+    remote: Option<RemoteClient>,
+    org_id: Option<String>,
+    team_id: Option<String>,
     user_id: String,
     token: String,
     port: u16,
@@ -141,10 +159,20 @@ async fn main() -> anyhow::Result<()> {
     let user_id = args.user_id.unwrap_or_else(default_user_id);
     let token = args.token.unwrap_or_else(random_token);
 
+    let remote = match (args.server_url, args.server_token) {
+        (Some(url), Some(tok)) if !url.trim().is_empty() && !tok.trim().is_empty() => {
+            Some(RemoteClient::new(url, tok))
+        }
+        _ => None,
+    };
+
     let state = Arc::new(AppState {
         store,
         embedder: embedder.clone(),
         extractor: RuleExtractor::new(),
+        remote,
+        org_id: args.org_id,
+        team_id: args.team_id,
         user_id: user_id.clone(),
         token: token.clone(),
         port: args.port,
@@ -301,6 +329,11 @@ async fn get_dashboard(State(st): State<Arc<AppState>>) -> Result<impl IntoRespo
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
+    let server_connected = st
+        .remote
+        .as_ref()
+        .map(|r| r.health().unwrap_or(false))
+        .unwrap_or(false);
     Ok(Json(json!({
         "brand": {
             "nameZh": brand::PRODUCT_NAME_ZH,
@@ -310,7 +343,7 @@ async fn get_dashboard(State(st): State<Arc<AppState>>) -> Result<impl IntoRespo
         },
         "stats": stats,
         "embedding": st.embedder.status(),
-        "serverConnected": false,
+        "serverConnected": server_connected,
     })))
 }
 
@@ -508,8 +541,48 @@ async fn retrieve_memories(
     let st2 = st.clone();
     let result = tokio::task::spawn_blocking(move || {
         let engine = RetrievalEngine::new(&st2.store, Some(st2.embedder.as_ref()));
-        let res = engine.retrieve(&st2.user_id, &ctx)?;
-        let hit_ids: Vec<String> = res.items.iter().map(|i| i.memory.id.clone()).collect();
+        let mut res = engine.retrieve(&st2.user_id, &ctx)?;
+        // 联合远程 L2/L3 检索（超时或不可用时自动降级为仅 L1）
+        if let (Some(remote), Some(org_id)) = (&st2.remote, &st2.org_id) {
+            let rreq = RemoteRetrieveRequest {
+                organization_id: org_id.clone(),
+                team_id: st2.team_id.clone(),
+                context: ctx.clone(),
+            };
+            match remote.retrieve(&rreq) {
+                Ok(remote_res) => {
+                    for h in remote_res.hits {
+                        let block = memoria_retrieval::assemble::render_memory(&h.memory);
+                        let t = memoria_core::util::estimate_tokens(&block) + 1;
+                        if res.tokens_used + t <= res.token_budget {
+                            res.tokens_used += t;
+                            res.items.push(memoria_retrieval::PackedMemory {
+                                zone: memoria_retrieval::Zone::of(&h.memory),
+                                memory: h.memory,
+                                score: h.score,
+                                tokens: t,
+                                reasons: h.reasons,
+                            });
+                        }
+                    }
+                    let blocks: Vec<String> = res
+                        .items
+                        .iter()
+                        .map(|p| memoria_retrieval::assemble::render_memory(&p.memory))
+                        .collect();
+                    res.injection = memoria_retrieval::render_injection(&blocks);
+                }
+                Err(e) => {
+                    res.degraded.push(format!("企业服务端不可达，已降级为本地 L1 检索：{e}"));
+                }
+            }
+        }
+        let hit_ids: Vec<String> = res
+            .items
+            .iter()
+            .filter(|i| i.memory.pool.is_local())
+            .map(|i| i.memory.id.clone())
+            .collect();
         let _ = st2.store.record_hits(&st2.user_id, &hit_ids);
         let _ = st2.store.log_retrieval(
             &res.trace_id,
@@ -719,28 +792,55 @@ fn build_promotion(
         &PromotionPolicy::default(),
     );
 
-    let pkg = json!({
-        "sourceMemoryId": m.id,
-        "sourcePool": m.pool,
-        "targetPool": req.target_pool,
-        "organizationId": req.organization_id,
-        "teamId": req.team_id,
-        "repoId": m.scope.repo_id,
-        "memoryType": m.memory_type,
-        "title": san_title,
-        "problem": san_problem,
-        "rootCause": san_rc,
-        "solution": san_solution,
-        "antiPattern": san_ap,
-        "applicability": m.applicability,
-        "limitations": m.limitations,
-        "techStack": m.scope.tech_stack,
-        "contentHash": m.content_hash,
-        "version": m.version,
-        "evidenceCount": evidences.len(),
-        "contributorHash": contributor_hash(&st.user_id, "shared"),
-    });
-    Ok((report, pkg, dlp))
+    let rec_id = new_id();
+    let pkg = PromotionPackage {
+        idempotency_key: rec_id,
+        source_memory_id: m.id.clone(),
+        source_pool: m.pool,
+        target_pool: req.target_pool,
+        organization_id: req
+            .organization_id
+            .clone()
+            .or_else(|| st.org_id.clone())
+            .unwrap_or_else(|| "default-org".into()),
+        team_id: req.team_id.clone().or_else(|| st.team_id.clone()),
+        repo_id: m.scope.repo_id.clone(),
+        memory_type: m.memory_type,
+        title: san_title,
+        problem: san_problem.clone(),
+        root_cause: san_rc,
+        solution: san_solution.clone(),
+        anti_pattern: san_ap,
+        applicability: m.applicability.clone(),
+        limitations: m.limitations.clone(),
+        tags: m.tags.clone(),
+        path_globs: m.scope.path_globs.clone(),
+        symbols: m.scope.symbols.clone(),
+        error_codes: m.scope.error_codes.clone(),
+        tech_stack: m.scope.tech_stack.clone(),
+        content_hash: m.content_hash.clone(),
+        version: m.version,
+        problem_fingerprint: cluster_fingerprint(&san_problem),
+        solution_fingerprint: cluster_fingerprint(&san_solution),
+        contributor_hash: contributor_hash(&st.user_id, "shared"),
+        evidences: evidences
+            .into_iter()
+            .map(|e| SanitizedEvidence {
+                source_type: e.source_type,
+                source_id: e.source_id,
+                task_id: e.task_id,
+                independence_key: e.independence_key,
+                verification_status: e.verification_status,
+                summary: e.summary.map(|s| sanitize(&s).0),
+            })
+            .collect(),
+        submitted_at: Utc::now(),
+    };
+    Ok((
+        report,
+        serde_json::to_value(&pkg).map_err(ApiError::internal)?,
+        dlp,
+    ))
 }
 
 async fn preview_promotion(
@@ -768,13 +868,21 @@ async fn create_promotion(
         if !report.eligible {
             return Err(ApiError::bad("晋升门禁未通过，请先在预览中查看失败项"));
         }
+        let mut status = "QUEUED".to_string();
+        if let Some(remote) = &st2.remote {
+            if let Ok(typed_pkg) = serde_json::from_value::<PromotionPackage>(pkg.clone()) {
+                if remote.submit_promotion(&typed_pkg).is_ok() {
+                    status = "SUBMITTED".to_string();
+                }
+            }
+        }
         let now = Utc::now();
         let rec = PromotionRecord {
             id: new_id(),
             memory_id: req.memory_id,
             user_id: st2.user_id.clone(),
             target_pool: req.target_pool,
-            status: "QUEUED".into(),
+            status,
             report: serde_json::to_value(&report).map_err(ApiError::internal)?,
             package: pkg,
             created_at: now,
@@ -804,7 +912,10 @@ async fn sync_status(State(st): State<Arc<AppState>>) -> Result<impl IntoRespons
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
     Ok(Json(json!({
-        "serverConfigured": false,
+        "serverConfigured": st.remote.is_some(),
+        "serverUrl": st.remote.as_ref().map(|r| r.base_url()),
+        "orgId": st.org_id,
+        "teamId": st.team_id,
         "pendingOutbox": outbox.len(),
         "items": outbox,
     })))
