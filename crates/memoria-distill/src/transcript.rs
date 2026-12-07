@@ -79,6 +79,15 @@ fn parse_jsonl_turns(
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        // 跳过 CodeAgentCLI 首行 system/init 元数据与子代理 sidechain 分支
+        if v.get("type").and_then(|x| x.as_str()) == Some("system") {
+            continue;
+        }
+        if v.get("isSidechain").and_then(|x| x.as_bool()) == Some(true) {
+            continue;
+        }
+        let is_cac = v.get("_cac_agentType").is_some() || v.get("_cac_providerId").is_some();
+        let agent_label = if is_cac { "codeagentcli" } else { "claude-jsonl" };
         let role = v
             .get("type")
             .or_else(|| v.get("role"))
@@ -98,7 +107,7 @@ fn parse_jsonl_turns(
                 repo_id: repo_id.map(|s| s.to_string()),
                 session_id: session_id.to_string(),
                 task_id: None,
-                agent_type: "claude-jsonl".into(),
+                agent_type: agent_label.into(),
                 event_type: EventType::PromptSubmitted,
                 timestamp: Utc::now(),
                 payload: json!({ "prompt": text }),
@@ -114,7 +123,7 @@ fn parse_jsonl_turns(
                 repo_id: repo_id.map(|s| s.to_string()),
                 session_id: session_id.to_string(),
                 task_id: None,
-                agent_type: "claude-jsonl".into(),
+                agent_type: agent_label.into(),
                 event_type: EventType::TestCompleted,
                 timestamp: Utc::now(),
                 payload: json!({
@@ -141,6 +150,7 @@ fn extract_text_from_json_entry(v: &Value) -> String {
     {
         return arr
             .iter()
+            .filter(|item| item.get("type").and_then(|t| t.as_str()) != Some("thinking"))
             .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
@@ -334,5 +344,20 @@ Assistant: 解决方案：在第一次使用时改为 session_id.clone() 即可�
         assert_eq!(evs.len(), 1);
         assert_eq!(props.len(), 1);
         assert!(props[0].draft.error_codes.contains(&"ORA-01017".to_string()));
+    }
+
+    #[test]
+    fn distills_codeagent_jsonl_skipping_sidechain_and_thinking() {
+        let jsonl = r#"{"type":"system","subtype":"init","sessionId":"cac-1","cwd":"C:\\repo","version":"1.2615.01.01.alpha"}
+{"type":"user","isSidechain":false,"_cac_agentType":"default","message":{"role":"user","content":"编译报错 E0382 borrow of moved value"}}
+{"type":"user","isSidechain":true,"_cac_agentType":"subagent","message":{"role":"user","content":"子代理噪音不应混入"}}
+{"type":"assistant","isSidechain":false,"_cac_providerId":"w3","message":{"role":"assistant","content":[{"type":"thinking","thinking":"internal thought"},{"type":"text","text":"解法：改为引用传递或 clone"}]}}"#;
+        let (evs, props) = distill_transcript(jsonl, "u1", "cac-1", Some("repo-1"), &[]);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].agent_type, "codeagentcli");
+        assert_eq!(props.len(), 1);
+        assert!(props[0].draft.error_codes.contains(&"E0382".to_string()));
+        assert!(!props[0].draft.problem.contains("子代理噪音"));
+        assert!(!props[0].draft.solution.contains("internal thought"));
     }
 }

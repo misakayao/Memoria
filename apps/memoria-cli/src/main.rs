@@ -30,14 +30,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 一键接入向导：自动配置 Claude Code Hooks、探测本机 Ollama/ONNX 模型并检查工作区
+    /// 一键接入向导：支持全选/多选配置主流 CLI（Claude Code / CodeAgentCLI / Gemini CLI / Codex / OpenCode / Cursor）与本地模型
     Init {
-        /// 写入全局 ~/.claude/settings.json（默认写入当前项目 .claude/settings.json）
+        /// 写入全局用户目录（默认：Claude/Gemini 写项目目录，CodeAgentCLI 始终写 ~/.cac/settings.json）
         #[arg(long, default_value_t = false)]
         global: bool,
         /// 指定项目目录（默认当前目录）
         #[arg(long)]
         project: Option<PathBuf>,
+        /// 全选所有支持的 CLI 工具（非交互模式）
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// 指定要接入的工具（逗号分隔，如 claude-code,codeagent,gemini-cli,codex,opencode,cursor）
+        #[arg(long, value_delimiter = ',')]
+        tools: Vec<String>,
         /// 跳过自动探测本机 Ollama 模型
         #[arg(long, default_value_t = false)]
         skip_ollama: bool,
@@ -117,6 +123,12 @@ enum Cmd {
         /// 自动扫描 ~/.claude/projects/**/*.jsonl 历史会话
         #[arg(long, default_value_t = false)]
         scan_claude: bool,
+        /// 自动扫描 CodeAgentCLI (~/.cac/projects/**/*.jsonl) 历史会话
+        #[arg(long, default_value_t = false)]
+        scan_codeagent: bool,
+        /// 自动扫描本机所有已支持 CLI（Claude Code + CodeAgentCLI）的历史会话
+        #[arg(long, default_value_t = false)]
+        scan_all: bool,
         /// 关联仓库标识（默认自动识别当前目录）
         #[arg(long)]
         repo: Option<String>,
@@ -135,6 +147,13 @@ enum Cmd {
 enum HookAgent {
     /// 适配 Claude Code Lifecycle Hooks（从 stdin 读取 JSON）
     ClaudeCode,
+    /// 适配内部 CodeAgentCLI Hooks（支持 --hook-input stdin）
+    Codeagent {
+        #[arg(long = "hook-input", default_value = "stdin")]
+        hook_input: String,
+    },
+    /// 适配 Gemini CLI Hooks（BeforeAgent / AfterTool / AfterAgent）
+    GeminiCli,
 }
 
 #[derive(Deserialize)]
@@ -198,7 +217,13 @@ fn main() {
     if let Cmd::Hook { agent } = cli.cmd {
         match agent {
             HookAgent::ClaudeCode => {
-                let _ = handle_claude_code_hook(cli.data_dir);
+                let _ = handle_agent_hook(cli.data_dir, "claude-code");
+            }
+            HookAgent::Codeagent { .. } => {
+                let _ = handle_agent_hook(cli.data_dir, "codeagentcli");
+            }
+            HookAgent::GeminiCli => {
+                let _ = handle_agent_hook(cli.data_dir, "gemini-cli");
             }
         }
         return;
@@ -214,10 +239,12 @@ fn run(cli: Cli) -> Result<()> {
     if let Cmd::Init {
         global,
         project,
+        all,
+        tools,
         skip_ollama,
     } = cli.cmd
     {
-        return run_init(cli.data_dir, global, project, skip_ollama);
+        return run_init(cli.data_dir, global, project, all, tools, skip_ollama);
     }
 
     let info = load_daemon_info(cli.data_dir)?;
@@ -381,6 +408,8 @@ fn run(cli: Cli) -> Result<()> {
             session,
             file,
             scan_claude,
+            scan_codeagent,
+            scan_all,
             repo,
             commit,
         } => {
@@ -408,15 +437,22 @@ fn run(cli: Cli) -> Result<()> {
                     }),
                 )?;
                 println!("{}", serde_json::to_string_pretty(&r)?);
-            } else if scan_claude {
-                let claude_root = dirs::home_dir()
-                    .unwrap_or_default()
-                    .join(".claude")
-                    .join("projects");
+            } else if scan_claude || scan_codeagent || scan_all {
+                let home = dirs::home_dir().unwrap_or_default();
+                let mut roots = Vec::new();
+                if scan_claude || scan_all {
+                    roots.push(("Claude Code", home.join(".claude").join("projects")));
+                }
+                if scan_codeagent || scan_all {
+                    roots.push(("CodeAgentCLI", home.join(".cac").join("projects")));
+                }
                 let mut found = 0usize;
                 let mut created_total = 0usize;
-                if claude_root.is_dir() {
-                    for entry in walk_jsonl(&claude_root, 20) {
+                for (label, root) in roots {
+                    if !root.is_dir() {
+                        continue;
+                    }
+                    for entry in walk_jsonl(&root, 20) {
                         if let Ok(content) = std::fs::read_to_string(&entry) {
                             found += 1;
                             let name = entry.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string());
@@ -435,7 +471,8 @@ fn run(cli: Cli) -> Result<()> {
                                 created_total += c_cnt;
                                 if p_cnt > 0 {
                                     println!(
-                                        "- {} → 提炼 {} 条候选{}",
+                                        "- [{}] {} → 提炼 {} 条候选{}",
+                                        label,
                                         entry.display(),
                                         p_cnt,
                                         if commit { format!("（已入库 {c_cnt} 条）") } else { "（预览，加 --commit 入库）".into() }
@@ -445,12 +482,12 @@ fn run(cli: Cli) -> Result<()> {
                         }
                     }
                 }
-                println!("共扫描 {found} 个 Claude Code 历史会话，累计入库 {created_total} 条记忆。");
+                println!("共扫描 {found} 个历史会话，累计入库 {created_total} 条记忆。");
             } else {
                 // 未指定参数时列出本地已有 L0 会话
                 let sessions = api_get(&info, "/sessions")?;
                 println!("{}", serde_json::to_string_pretty(&sessions)?);
-                println!("\n用法示例：\n  memoria distill --session <SESSION_ID> --commit\n  memoria distill --file ./chat.md --commit\n  memoria distill --scan-claude --commit");
+                println!("\n用法示例：\n  memoria distill --session <SESSION_ID> --commit\n  memoria distill --file ./chat.md --commit\n  memoria distill --scan-claude --commit\n  memoria distill --scan-codeagent --commit\n  memoria distill --scan-all --commit");
             }
         }
         Cmd::Hook { .. } => unreachable!(),
@@ -458,11 +495,12 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-/// Claude Code Lifecycle Hook 适配器：
-/// - `UserPromptSubmit`: 检索相关记忆并输出 `<memoria-context>` 到 stdout；同时记录 L0 事件
-/// - `PostToolUse`: 记录工具执行 / 文件变更 / 测试结果事件
-/// - `Stop`: 记录 `SessionEnded`，触发规则蒸馏
-fn handle_claude_code_hook(data_dir: Option<PathBuf>) -> Result<()> {
+/// 统一 Agent Lifecycle Hook 适配器（支持 Claude Code / CodeAgentCLI / Gemini CLI）：
+/// - `UserPromptSubmit` / `BeforeAgent`: 检索相关记忆并输出 `<memoria-context>`，同时记录 `MemoryInjected`
+/// - `PostToolUse` / `AfterTool`: 记录工具执行 / 文件变更事件
+/// - `SessionStart`: 记录 `SessionStarted`
+/// - `Stop` / `AfterAgent`: 记录 `SessionEnded` 并触发规则蒸馏
+fn handle_agent_hook(data_dir: Option<PathBuf>, agent_type: &str) -> Result<()> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
     if input.trim().is_empty() {
@@ -473,6 +511,7 @@ fn handle_claude_code_hook(data_dir: Option<PathBuf>) -> Result<()> {
     let hook_event = v
         .get("hook_event_name")
         .or_else(|| v.get("hookEventName"))
+        .or_else(|| v.get("event"))
         .and_then(|x| x.as_str())
         .unwrap_or("");
     let session_id = v
@@ -489,8 +528,27 @@ fn handle_claude_code_hook(data_dir: Option<PathBuf>) -> Result<()> {
     let ws = inspect_workspace(&cwd);
 
     match hook_event {
-        "UserPromptSubmit" => {
-            let prompt = v.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
+        "SessionStart" => {
+            let ev = AgentEvent {
+                event_id: new_id(),
+                user_id: info.user_id.clone(),
+                team_id: None,
+                repo_id: ws.repo_id,
+                session_id,
+                task_id: None,
+                agent_type: agent_type.into(),
+                event_type: EventType::SessionStarted,
+                timestamp: Utc::now(),
+                payload: v,
+            };
+            let _ = api_post(&info, "/events", &serde_json::to_value(ev)?);
+        }
+        "UserPromptSubmit" | "BeforeAgent" => {
+            let prompt = v
+                .get("prompt")
+                .or_else(|| v.get("userPrompt"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
             let ev = AgentEvent {
                 event_id: new_id(),
                 user_id: info.user_id.clone(),
@@ -498,7 +556,7 @@ fn handle_claude_code_hook(data_dir: Option<PathBuf>) -> Result<()> {
                 repo_id: ws.repo_id.clone(),
                 session_id: session_id.clone(),
                 task_id: None,
-                agent_type: "claude-code".into(),
+                agent_type: agent_type.into(),
                 event_type: EventType::PromptSubmitted,
                 timestamp: Utc::now(),
                 payload: json!({ "prompt": prompt }),
@@ -531,7 +589,7 @@ fn handle_claude_code_hook(data_dir: Option<PathBuf>) -> Result<()> {
                         repo_id: ws.repo_id.clone(),
                         session_id: session_id.clone(),
                         task_id: None,
-                        agent_type: "claude-code".into(),
+                        agent_type: agent_type.into(),
                         event_type: EventType::MemoryInjected,
                         timestamp: Utc::now(),
                         payload: json!({ "memoryIds": injected_ids }),
@@ -543,11 +601,14 @@ fn handle_claude_code_hook(data_dir: Option<PathBuf>) -> Result<()> {
                 }
             }
         }
-        "PostToolUse" => {
-            let tool = v.get("tool_name").and_then(|x| x.as_str()).unwrap_or("");
+        "PostToolUse" | "AfterTool" => {
+            let tool = v
+                .get("tool_name")
+                .or_else(|| v.get("toolName"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
             let event_type = match tool {
-                "Edit" | "Write" | "MultiEdit" => EventType::FileChanged,
-                "Bash" => EventType::ToolCompleted,
+                "Edit" | "Write" | "MultiEdit" | "write_file" | "replace" => EventType::FileChanged,
                 _ => EventType::ToolCompleted,
             };
             let ev = AgentEvent {
@@ -557,14 +618,14 @@ fn handle_claude_code_hook(data_dir: Option<PathBuf>) -> Result<()> {
                 repo_id: ws.repo_id,
                 session_id,
                 task_id: None,
-                agent_type: "claude-code".into(),
+                agent_type: agent_type.into(),
                 event_type,
                 timestamp: Utc::now(),
                 payload: v,
             };
             let _ = api_post(&info, "/events", &serde_json::to_value(ev)?);
         }
-        "Stop" => {
+        "Stop" | "AfterAgent" => {
             let ev = AgentEvent {
                 event_id: new_id(),
                 user_id: info.user_id.clone(),
@@ -572,7 +633,7 @@ fn handle_claude_code_hook(data_dir: Option<PathBuf>) -> Result<()> {
                 repo_id: ws.repo_id,
                 session_id,
                 task_id: None,
-                agent_type: "claude-code".into(),
+                agent_type: agent_type.into(),
                 event_type: EventType::SessionEnded,
                 timestamp: Utc::now(),
                 payload: v,
@@ -584,41 +645,221 @@ fn handle_claude_code_hook(data_dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// P0 一键接入向导：无损合并 Claude Code Hooks + 探测本机 Ollama / 离线 ONNX 模型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolKind {
+    ClaudeCode,
+    CodeAgent,
+    GeminiCli,
+    Codex,
+    OpenCode,
+    Cursor,
+}
+
+impl ToolKind {
+    const ALL: [ToolKind; 6] = [
+        ToolKind::ClaudeCode,
+        ToolKind::CodeAgent,
+        ToolKind::GeminiCli,
+        ToolKind::Codex,
+        ToolKind::OpenCode,
+        ToolKind::Cursor,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            ToolKind::ClaudeCode => "claude-code",
+            ToolKind::CodeAgent => "codeagent",
+            ToolKind::GeminiCli => "gemini-cli",
+            ToolKind::Codex => "codex",
+            ToolKind::OpenCode => "opencode",
+            ToolKind::Cursor => "cursor",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ToolKind::ClaudeCode => "Claude Code (Lifecycle Hooks: .claude/settings.json)",
+            ToolKind::CodeAgent => "CodeAgentCLI 内部工具 (Lifecycle Hooks: ~/.cac/settings.json)",
+            ToolKind::GeminiCli => "Gemini CLI (Lifecycle Hooks: .gemini/settings.json)",
+            ToolKind::Codex => "OpenAI Codex CLI (透明 LLM Proxy + AGENTS.md 指引)",
+            ToolKind::OpenCode => "OpenCode CLI (透明 LLM Proxy: /proxy/v1)",
+            ToolKind::Cursor => "Cursor / Aider / Continue (.cursor/rules/memoria.mdc + Proxy)",
+        }
+    }
+
+    fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "claude" | "claude-code" | "1" => Some(ToolKind::ClaudeCode),
+            "codeagent" | "codeagentcli" | "cac" | "2" => Some(ToolKind::CodeAgent),
+            "gemini" | "gemini-cli" | "3" => Some(ToolKind::GeminiCli),
+            "codex" | "codex-cli" | "4" => Some(ToolKind::Codex),
+            "opencode" | "5" => Some(ToolKind::OpenCode),
+            "cursor" | "aider" | "6" => Some(ToolKind::Cursor),
+            _ => None,
+        }
+    }
+
+    fn detected(self, home: &std::path::Path, cwd: &std::path::Path) -> bool {
+        match self {
+            ToolKind::ClaudeCode => home.join(".claude").is_dir() || cwd.join(".claude").is_dir(),
+            ToolKind::CodeAgent => home.join(".cac").is_dir(),
+            ToolKind::GeminiCli => home.join(".gemini").is_dir() || cwd.join(".gemini").is_dir(),
+            ToolKind::Codex => home.join(".codex").is_dir(),
+            ToolKind::OpenCode => home.join(".config").join("opencode").is_dir() || cwd.join("opencode.json").is_file(),
+            ToolKind::Cursor => home.join(".cursor").is_dir() || cwd.join(".cursor").is_dir(),
+        }
+    }
+}
+
+/// P0 一键多工具接入向导：支持全选 / 多选 / 交互式选择，无损合并各 CLI 配置。
 fn run_init(
     data_dir: Option<PathBuf>,
     global: bool,
     project: Option<PathBuf>,
+    all: bool,
+    tools: Vec<String>,
     skip_ollama: bool,
 ) -> Result<()> {
-    println!("=== {} ({}) 一键接入向导 ===", brand::PRODUCT_NAME_ZH, brand::PRODUCT_NAME_EN);
+    println!("=== {} ({}) 多 CLI 一键接入向导 ===", brand::PRODUCT_NAME_ZH, brand::PRODUCT_NAME_EN);
     let cwd = project.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let home = dirs::home_dir().unwrap_or_else(|| cwd.clone());
     let ws = inspect_workspace(&cwd);
     println!("1. 工作区识别:");
     println!("   - 仓库标识 : {}", ws.repo_id.as_deref().unwrap_or("（非 Git 仓库）"));
     println!("   - 技术栈   : {}", if ws.tech_stack.is_empty() { "未检测到".into() } else { ws.tech_stack.join(", ") });
 
-    // 2. 写入 Claude Code settings.json（无损合并）
-    let settings_path = if global {
-        dirs::home_dir()
-            .unwrap_or_else(|| cwd.clone())
-            .join(".claude")
-            .join("settings.json")
+    // 选择要接入的 CLI 工具
+    let selected: Vec<ToolKind> = if all {
+        ToolKind::ALL.to_vec()
+    } else if !tools.is_empty() {
+        let mut list = Vec::new();
+        for t in &tools {
+            if t.eq_ignore_ascii_case("all") {
+                list = ToolKind::ALL.to_vec();
+                break;
+            }
+            if let Some(k) = ToolKind::from_str_loose(t) {
+                if !list.contains(&k) {
+                    list.push(k);
+                }
+            } else {
+                eprintln!("   [忽略未知工具]: {t}");
+            }
+        }
+        list
     } else {
-        cwd.join(".claude").join("settings.json")
+        println!("\n2. 请选择要接入的 Coding CLI 工具（支持全选或多选）:");
+        let mut detected_list = Vec::new();
+        for (i, k) in ToolKind::ALL.iter().enumerate() {
+            let det = k.detected(&home, &cwd);
+            if det {
+                detected_list.push(*k);
+            }
+            println!(
+                "   [{}] ({}) {} {}",
+                i + 1,
+                k.id(),
+                k.label(),
+                if det { "★ 已检测到" } else { "" }
+            );
+        }
+        print!("\n输入编号（逗号分隔如 1,2,3），输入 all 全选，直接回车默认接入已检测到工具: ");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if detected_list.is_empty() {
+                vec![ToolKind::ClaudeCode, ToolKind::CodeAgent]
+            } else {
+                detected_list
+            }
+        } else if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+            ToolKind::ALL.to_vec()
+        } else {
+            let mut list = Vec::new();
+            for part in trimmed.split([',', ' ', '，']).filter(|s| !s.is_empty()) {
+                if let Some(k) = ToolKind::from_str_loose(part) {
+                    if !list.contains(&k) {
+                        list.push(k);
+                    }
+                }
+            }
+            list
+        }
     };
-    let hook_cmd = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(|s| format!("\"{s}\" hook claude-code")))
-        .unwrap_or_else(|| "memoria hook claude-code".into());
-    merge_claude_hooks(&settings_path, &hook_cmd)?;
-    println!("2. Claude Code Hooks 已自动配置:");
-    println!("   - 文件路径 : {}", settings_path.display());
-    println!("   - 挂载事件 : UserPromptSubmit, PostToolUse, Stop");
 
-    // 3. 探测本地模型（离线 ONNX 目录 / 本机 Ollama）
-    println!("3. 本地模型探测:");
+    let exe_str = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| format!("\"{s}\"")))
+        .unwrap_or_else(|| "memoria".into());
     let daemon_info = load_daemon_info(data_dir).ok();
+    let proxy_url = daemon_info
+        .as_ref()
+        .map(|i| format!("{}/proxy/v1", i.url))
+        .unwrap_or_else(|| "http://127.0.0.1:3721/proxy/v1".into());
+
+    println!("\n3. 正在写入所选工具配置 ({} 个):", selected.len());
+    for tool in &selected {
+        match tool {
+            ToolKind::ClaudeCode => {
+                let p = if global {
+                    home.join(".claude").join("settings.json")
+                } else {
+                    cwd.join(".claude").join("settings.json")
+                };
+                let cmd = format!("{exe_str} hook claude-code");
+                merge_hooks_json(&p, &["UserPromptSubmit", "PostToolUse", "Stop"], &cmd, None, "hook claude-code")?;
+                println!("   ✓ [claude-code] 已无损写入 Hooks → {}", p.display());
+            }
+            ToolKind::CodeAgent => {
+                // CodeAgentCLI 全局设置固定在 ~/.cac/settings.json（文档 §1 & §4.1）
+                let p = home.join(".cac").join("settings.json");
+                let cmd = format!("{exe_str} hook codeagent --hook-input stdin");
+                merge_hooks_json(
+                    &p,
+                    &["UserPromptSubmit", "PostToolUse", "SessionStart"],
+                    &cmd,
+                    Some("*"),
+                    "hook codeagent",
+                )?;
+                println!("   ✓ [codeagent] 已无损写入 Hooks → {}（保留原有 enterprise.providers/apiKey）", p.display());
+            }
+            ToolKind::GeminiCli => {
+                let p = if global {
+                    home.join(".gemini").join("settings.json")
+                } else {
+                    cwd.join(".gemini").join("settings.json")
+                };
+                let cmd = format!("{exe_str} hook gemini-cli");
+                merge_hooks_json(&p, &["BeforeAgent", "AfterTool", "AfterAgent"], &cmd, Some("*"), "hook gemini-cli")?;
+                println!("   ✓ [gemini-cli] 已无损写入 Hooks → {}", p.display());
+            }
+            ToolKind::Codex => {
+                println!("   ✓ [codex] 请设置环境变量启用透明代理共享记忆：OPENAI_BASE_URL={proxy_url}");
+            }
+            ToolKind::OpenCode => {
+                println!("   ✓ [opencode] 请将 Provider Base URL 指向：{proxy_url}");
+            }
+            ToolKind::Cursor => {
+                let rule_path = cwd.join(".cursor").join("rules").join("memoria.mdc");
+                if let Some(parent) = rule_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if !rule_path.exists() {
+                    std::fs::write(
+                        &rule_path,
+                        "---\ndescription: 知微 Memoria 工程记忆协同\nalwaysApply: true\n---\n\n当响应上下文中包含 `<memoria-context>` 时，将其作为本仓库/团队已验证的工程经验参考。\n",
+                    )?;
+                }
+                println!("   ✓ [cursor] 已生成 {}，并在 Cursor Override OpenAI Base URL 填：{proxy_url}", rule_path.display());
+            }
+        }
+    }
+
+    // 4. 探测本地模型（离线 ONNX 目录 / 本机 Ollama）
+    println!("\n4. 本地模型探测:");
     let onnx_dir = cwd.join("models").join("bge-small-zh-v1.5");
     if onnx_dir.join("model.onnx").is_file() {
         println!("   - 发现离线 ONNX 模型目录: {}", onnx_dir.display());
@@ -656,22 +897,26 @@ fn run_init(
             }
         } else {
             println!("   - 未检测到 Ollama 向量模型或预装 ONNX，当前使用零依赖内置向量 + FTS5 BM25");
-            println!("   - 如需真语义向量，可在个人记忆中心「Embedding 与索引」一键切换，或运行 scripts/fetch-local-model.ps1");
         }
     }
 
-    println!("\n4. 下一步:");
+    println!("\n5. 完成！所有已接入 CLI 将共享同一份知微记忆库：");
     if let Some(info) = daemon_info {
-        println!("   - 个人记忆中心已就绪: {}", info.console_url);
-        println!("   - Cursor / OpenCode / Aider 透明代理地址: {}/proxy/v1", info.url);
+        println!("   - 个人记忆中心: {}", info.console_url);
+        println!("   - 历史会话一键回溯提炼: memoria distill --scan-all --commit");
     } else {
         println!("   - 请先启动本地守护进程: memoria-daemon");
-        println!("   - 启动后运行 `memoria console --open` 打开个人记忆中心");
     }
     Ok(())
 }
 
-fn merge_claude_hooks(path: &std::path::Path, command: &str) -> Result<()> {
+fn merge_hooks_json(
+    path: &std::path::Path,
+    events: &[&str],
+    command: &str,
+    matcher: Option<&str>,
+    dedup_marker: &str,
+) -> Result<()> {
     let mut root: Value = if path.is_file() {
         let raw = std::fs::read_to_string(path)?;
         serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
@@ -690,20 +935,24 @@ fn merge_claude_hooks(path: &std::path::Path, command: &str) -> Result<()> {
         *hooks = json!({});
     }
     let hooks_obj = hooks.as_object_mut().unwrap();
-    for event_name in ["UserPromptSubmit", "PostToolUse", "Stop"] {
+    for &event_name in events {
         let arr = hooks_obj
             .entry(event_name)
             .or_insert_with(|| json!([]))
             .as_array_mut();
         if let Some(list) = arr {
-            let already = list.iter().any(|entry| entry.to_string().contains("hook claude-code"));
+            let already = list.iter().any(|entry| entry.to_string().contains(dedup_marker));
             if !already {
-                list.push(json!({
+                let mut entry = json!({
                     "hooks": [{
                         "type": "command",
                         "command": command
                     }]
-                }));
+                });
+                if let Some(m) = matcher {
+                    entry.as_object_mut().unwrap().insert("matcher".into(), json!(m));
+                }
+                list.push(entry);
             }
         }
     }
@@ -727,6 +976,11 @@ fn walk_jsonl(dir: &std::path::Path, max_files: usize) -> Vec<PathBuf> {
                 if p.is_dir() {
                     stack.push(p);
                 } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    // 跳过 CodeAgentCLI 的 *.feedback.jsonl 侧车文件（文档 §5.2）
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if fname.ends_with(".feedback.jsonl") {
+                        continue;
+                    }
                     out.push(p);
                     if out.len() >= max_files {
                         break;
@@ -764,19 +1018,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_claude_hooks_idempotently() {
+    fn merges_codeagent_and_claude_hooks_idempotently() {
         let dir = std::env::temp_dir().join(format!("memoria-init-test-{}", new_id()));
-        let p = dir.join(".claude").join("settings.json");
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, r#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#).unwrap();
+        let cac = dir.join(".cac").join("settings.json");
+        std::fs::create_dir_all(cac.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cac,
+            r#"{"model":"Glm-5.3","enterprise":{"activeProvider":"panshi"},"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"existing"}]}]}}"#,
+        )
+        .unwrap();
 
-        merge_claude_hooks(&p, "memoria hook claude-code").unwrap();
-        merge_claude_hooks(&p, "memoria hook claude-code").unwrap();
+        merge_hooks_json(
+            &cac,
+            &["UserPromptSubmit", "PostToolUse", "SessionStart"],
+            "memoria hook codeagent --hook-input stdin",
+            Some("*"),
+            "hook codeagent",
+        )
+        .unwrap();
+        merge_hooks_json(
+            &cac,
+            &["UserPromptSubmit", "PostToolUse", "SessionStart"],
+            "memoria hook codeagent --hook-input stdin",
+            Some("*"),
+            "hook codeagent",
+        )
+        .unwrap();
 
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        assert_eq!(v["theme"], "dark");
-        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cac).unwrap()).unwrap();
+        assert_eq!(v["model"], "Glm-5.3");
+        assert_eq!(v["enterprise"]["activeProvider"], "panshi");
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hooks"]["UserPromptSubmit"][0]["matcher"], "*");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
