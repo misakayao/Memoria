@@ -102,6 +102,18 @@ pub struct OutboxItem {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub repo_id: Option<String>,
+    pub agent_type: String,
+    pub event_count: i64,
+    pub distilled: bool,
+    pub started_at: String,
+    pub ended_at: String,
+}
+
 /// 线程安全的本地 SQLite 存储封装。
 #[derive(Clone)]
 pub struct LocalStore {
@@ -226,6 +238,34 @@ impl LocalStore {
             params![session_id],
         )?;
         Ok(n)
+    }
+
+    pub fn list_sessions(&self, user_id: &str, limit: usize) -> StorageResult<Vec<SessionSummary>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT session_id, MAX(repo_id), MAX(agent_type), COUNT(*), MIN(distilled), MIN(ts), MAX(ts)
+             FROM l0_events
+             WHERE user_id = ?1
+             GROUP BY session_id
+             ORDER BY MAX(ts) DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![user_id, limit as i64], |r| {
+            Ok(SessionSummary {
+                session_id: r.get(0)?,
+                repo_id: r.get(1)?,
+                agent_type: r.get(2)?,
+                event_count: r.get(3)?,
+                distilled: r.get::<_, i64>(4)? != 0,
+                started_at: r.get(5)?,
+                ended_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn purge_old_events(&self, older_than_days: i64) -> StorageResult<usize> {
@@ -422,6 +462,72 @@ impl LocalStore {
             }
         }
         Ok(())
+    }
+
+    /// P1：记录正/负反馈并在触发阈值时执行确定性自动熔断（Quarantine Circuit Breaker）。
+    ///
+    /// 返回 `(更新后的记忆, 是否触发了自动熔断)`。
+    pub fn record_feedback(
+        &self,
+        user_id: &str,
+        id: &str,
+        positive: bool,
+        reason: &str,
+    ) -> StorageResult<Option<(MemoryUnit, bool)>> {
+        let Some(mut m) = self.get_memory(user_id, id)? else {
+            return Ok(None);
+        };
+        if positive {
+            m.positive_feedback += 1;
+        } else {
+            m.negative_feedback += 1;
+        }
+        let mut quarantined = false;
+        if !positive
+            && m.negative_feedback >= 3
+            && m.negative_feedback > m.positive_feedback * 2
+            && m.trust != memoria_core::TrustLevel::Authoritative
+            && m.priority != memoria_core::Priority::P0
+        {
+            if let Ok(next) = m.state.transition(LifecycleState::Quarantined) {
+                let from = m.state;
+                m.state = next;
+                quarantined = true;
+                let _ = self.log_lifecycle(
+                    &m.id,
+                    Some(from),
+                    next,
+                    &format!("auto-quarantined by feedback circuit breaker: {reason}"),
+                );
+            }
+        }
+        m.updated_at = Utc::now();
+        self.upsert_memory(&m)?;
+        Ok(Some((m, quarantined)))
+    }
+
+    /// 提取同一会话中所有 `MemoryInjected` 事件关联的记忆 ID，供隐式效果归因使用。
+    pub fn session_injected_memory_ids(&self, session_id: &str) -> StorageResult<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload FROM l0_events WHERE session_id = ?1 AND event_type = 'MemoryInjected'",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for r in rows {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&r?) {
+                if let Some(arr) = v.get("memoryIds").and_then(|a| a.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if !ids.contains(&s.to_string()) {
+                                ids.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ids)
     }
 
     // ==================== Evidence & Relations ====================

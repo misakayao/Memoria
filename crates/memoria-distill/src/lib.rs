@@ -5,8 +5,10 @@
 //! - 借鉴 Mem0：结合已有记忆执行 ADD / UPDATE / DELETE / NOOP / CONFLICT 提议；
 //! - 确定性优先：只在明确工程状态跃迁（Fail → Pass、DTS 闭环、Review 修复）时提取高价值记忆。
 
+pub mod conflict;
 pub mod llm;
 pub mod skill;
+pub mod transcript;
 
 use std::collections::HashSet;
 
@@ -255,7 +257,7 @@ impl MemoryExtractor for RuleExtractor {
 }
 
 /// 借鉴 Mem0 的去重决策：完全一致 → NOOP；高度相似 → UPDATE；否则 → ADD。
-fn decide_dedup(draft: &MemoryDraft, existing: &[MemoryUnit]) -> (DistillOp, Option<String>, String) {
+pub(crate) fn decide_dedup(draft: &MemoryDraft, existing: &[MemoryUnit]) -> (DistillOp, Option<String>, String) {
     let draft_tokens: HashSet<String> = tokenize_for_query(&format!("{} {}", draft.title, draft.problem))
         .into_iter()
         .collect();

@@ -28,7 +28,9 @@ use memoria_core::{
     AgentEvent, EventType, EvidenceRecord, EvidenceSource, MemoryDraft, MemoryPatch, MemoryType,
     MemoryUnit, Pool, VerificationStatus,
 };
+use memoria_distill::conflict::detect_near_conflicts;
 use memoria_distill::llm::{ActiveExtractor, LlmExtractor, LlmExtractorConfig};
+use memoria_distill::transcript::distill_transcript;
 use memoria_distill::{DistillOp, MemoryExtractor, RuleExtractor};
 use memoria_embedding::{EmbeddingConfig, EmbeddingWorker, HttpReranker, Reranker};
 use memoria_governance::{evaluate_promotion, PromotionPolicy, PromotionStage};
@@ -346,9 +348,13 @@ async fn main() -> anyhow::Result<()> {
             get(get_memory).patch(patch_memory).delete(delete_memory),
         )
         .route("/memories/{id}/evidence", post(add_evidence))
+        .route("/memories/{id}/feedback", post(feedback_memory))
         .route("/retrieve", post(retrieve_memories))
         .route("/search/explain", post(explain_search))
         .route("/events", post(ingest_event))
+        .route("/sessions", get(list_sessions))
+        .route("/sessions/import", post(import_session_transcript))
+        .route("/sessions/{session_id}/distill", post(distill_existing_session))
         .route("/embedding/status", get(embedding_status))
         .route("/embedding/config", patch(update_embedding_config))
         .route("/embedding/test", post(test_embedding))
@@ -527,8 +533,12 @@ async fn create_memory(
         .map_err(|e| ApiError::bad(e.to_string()))?;
     let st2 = st.clone();
     let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<MemoryUnit> {
+        let existing = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
         st2.store.upsert_memory(&unit)?;
         st2.store.log_lifecycle(&unit.id, None, unit.state, "created")?;
+        for rel in detect_near_conflicts(&unit, &existing) {
+            let _ = st2.store.add_relation(&rel);
+        }
         maybe_index_vector(&st2, &unit);
         Ok(unit)
     })
@@ -668,6 +678,34 @@ async fn add_evidence(
     .await
     .map_err(ApiError::internal)??;
     Ok((StatusCode::CREATED, Json(ev)))
+}
+
+#[derive(Deserialize)]
+struct FeedbackReq {
+    positive: bool,
+    reason: Option<String>,
+}
+
+async fn feedback_memory(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<FeedbackReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let reason = req.reason.unwrap_or_else(|| "manual console feedback".into());
+    let res = tokio::task::spawn_blocking(move || {
+        st2.store.record_feedback(&st2.user_id, &id, req.positive, &reason)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    let Some((memory, auto_quarantined)) = res else {
+        return Err(ApiError::not_found("memory not found"));
+    };
+    Ok(Json(json!({
+        "memory": memory,
+        "autoQuarantined": auto_quarantined,
+    })))
 }
 
 async fn retrieve_memories(
@@ -829,6 +867,22 @@ async fn ingest_event(
     let st2 = st.clone();
     let distilled_ids = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
         st2.store.insert_event(&ev)?;
+        // P1 隐式效果归因：将测试通过 / 代码采纳 / 代码回退关联到本会话注入的记忆
+        let implicit_signal = match ev.event_type {
+            EventType::CodeAccepted => Some((true, "implicit CodeAccepted")),
+            EventType::CodeReverted => Some((false, "implicit CodeReverted")),
+            EventType::TestCompleted if ev.outcome_passed() == Some(true) => {
+                Some((true, "implicit TestCompleted PASS"))
+            }
+            _ => None,
+        };
+        if let Some((positive, reason)) = implicit_signal {
+            if let Ok(injected_ids) = st2.store.session_injected_memory_ids(&session_id) {
+                for mid in injected_ids {
+                    let _ = st2.store.record_feedback(&st2.user_id, &mid, positive, reason);
+                }
+            }
+        }
         let mut created = Vec::new();
         if trigger_distill {
             let events = st2.store.list_session_events(&session_id)?;
@@ -839,6 +893,9 @@ async fn ingest_event(
                     if let Ok(unit) = p.draft.into_unit(&st2.user_id) {
                         if st2.store.find_by_content_hash(&st2.user_id, &unit.content_hash)?.is_none() {
                             st2.store.upsert_memory(&unit)?;
+                            for rel in detect_near_conflicts(&unit, &existing) {
+                                let _ = st2.store.add_relation(&rel);
+                            }
                             let c_hash = contributor_hash(&st2.user_id, "local");
                             let ev_rec = EvidenceRecord {
                                 id: new_id(),
@@ -883,6 +940,128 @@ async fn ingest_event(
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "distilledMemories": distilled_ids })),
     ))
+}
+
+async fn list_sessions(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let list = tokio::task::spawn_blocking(move || st2.store.list_sessions(&st2.user_id, 100))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(list))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SessionDistillReq {
+    #[serde(default)]
+    commit: bool,
+}
+
+async fn distill_existing_session(
+    State(st): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+    Json(req): Json<SessionDistillReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let events = st2.store.list_session_events(&session_id)?;
+        let existing = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
+        let proposals = st2.extractor.extract(&events, &existing);
+        let mut created = Vec::new();
+        if req.commit {
+            for p in &proposals {
+                if p.operation == DistillOp::Add {
+                    if let Ok(unit) = p.draft.clone().into_unit(&st2.user_id) {
+                        if st2.store.find_by_content_hash(&st2.user_id, &unit.content_hash)?.is_none() {
+                            st2.store.upsert_memory(&unit)?;
+                            for rel in detect_near_conflicts(&unit, &existing) {
+                                let _ = st2.store.add_relation(&rel);
+                            }
+                            maybe_index_vector(&st2, &unit);
+                            created.push(unit);
+                        }
+                    }
+                }
+            }
+            let _ = st2.store.mark_session_distilled(&session_id);
+        }
+        Ok(json!({
+            "sessionId": session_id,
+            "eventCount": events.len(),
+            "proposals": proposals,
+            "createdMemories": created,
+        }))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportSessionReq {
+    content: String,
+    repo_id: Option<String>,
+    session_name: Option<String>,
+    #[serde(default)]
+    commit: bool,
+}
+
+async fn import_session_transcript(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ImportSessionReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    if req.content.trim().is_empty() {
+        return Err(ApiError::bad("session content must not be empty"));
+    }
+    let st2 = st.clone();
+    let session_id = req
+        .session_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("retro-{}", &new_id()[..8]));
+    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let existing = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
+        let (events, proposals) = distill_transcript(
+            &req.content,
+            &st2.user_id,
+            &session_id,
+            req.repo_id.as_deref(),
+            &existing,
+        );
+        let mut created = Vec::new();
+        if req.commit {
+            for ev in &events {
+                let _ = st2.store.insert_event(ev);
+            }
+            for p in &proposals {
+                if p.operation == DistillOp::Add {
+                    if let Ok(unit) = p.draft.clone().into_unit(&st2.user_id) {
+                        if st2.store.find_by_content_hash(&st2.user_id, &unit.content_hash)?.is_none() {
+                            st2.store.upsert_memory(&unit)?;
+                            for rel in detect_near_conflicts(&unit, &existing) {
+                                let _ = st2.store.add_relation(&rel);
+                            }
+                            maybe_index_vector(&st2, &unit);
+                            created.push(unit);
+                        }
+                    }
+                }
+            }
+            let _ = st2.store.mark_session_distilled(&session_id);
+        }
+        Ok(json!({
+            "sessionId": session_id,
+            "parsedEvents": events.len(),
+            "proposals": proposals,
+            "createdMemories": created,
+        }))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(out))
 }
 
 async fn embedding_status(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {

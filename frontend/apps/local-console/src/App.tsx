@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, bootstrapToken, DashboardPayload, MemoryUnit, setStoredToken } from './api';
 
-type Tab = 'dashboard' | 'memories' | 'lab' | 'promote' | 'embedding' | 'privacy';
+type Tab = 'dashboard' | 'memories' | 'sessions' | 'lab' | 'promote' | 'embedding' | 'privacy';
 
 const splitCsv = (v: string) => v.split(',').map((s) => s.trim()).filter(Boolean);
 
@@ -24,6 +24,13 @@ export default function App() {
   const [solution, setSolution] = useState('');
   const [errorCodes, setErrorCodes] = useState('');
   const [techStack, setTechStack] = useState('');
+
+  // Sessions retro-distill
+  const [sessions, setSessions] = useState<any[]>([]);
+  const [retroContent, setRetroContent] = useState('');
+  const [retroRepo, setRetroRepo] = useState('');
+  const [retroName, setRetroName] = useState('');
+  const [retroResult, setRetroResult] = useState<any>(null);
 
   // Retrieval Lab
   const [labQuery, setLabQuery] = useState('');
@@ -130,10 +137,58 @@ export default function App() {
     }
   };
 
+  const loadSessions = async () => {
+    try {
+      setSessions(await api<any[]>('/sessions'));
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const runRetroImport = async (commit: boolean) => {
+    try {
+      setError(null);
+      const res = await api<any>('/sessions/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          content: retroContent,
+          repoId: retroRepo || null,
+          sessionName: retroName || null,
+          commit,
+        }),
+      });
+      setRetroResult(res);
+      if (commit) {
+        await loadSessions();
+        await loadMemories();
+      }
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const distillRecordedSession = async (sid: string, commit: boolean) => {
+    try {
+      setError(null);
+      const res = await api<any>(`/sessions/${encodeURIComponent(sid)}/distill`, {
+        method: 'POST',
+        body: JSON.stringify({ commit }),
+      });
+      setRetroResult(res);
+      if (commit) {
+        await loadSessions();
+        await loadMemories();
+      }
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
   useEffect(() => {
     if (!token) return;
     if (tab === 'dashboard') loadDashboard();
     if (tab === 'memories') loadMemories();
+    if (tab === 'sessions') loadSessions();
     if (tab === 'promote') loadPromotions();
     if (tab === 'embedding') loadEmbedding();
   }, [tab, token]);
@@ -170,6 +225,25 @@ export default function App() {
 
   const handleDelete = async (id: string) => {
     await api(`/memories/${id}`, { method: 'DELETE' });
+    await loadMemories();
+  };
+
+  const handleFeedback = async (id: string, positive: boolean) => {
+    const res = await api<any>(`/memories/${id}/feedback`, {
+      method: 'POST',
+      body: JSON.stringify({ positive }),
+    });
+    if (res.autoQuarantined) {
+      setError(`记忆 ${id.slice(0, 8)} 连续负反馈达到熔断阈值，已自动隔离（QUARANTINED）！`);
+    }
+    await loadMemories();
+  };
+
+  const handleRestore = async (id: string) => {
+    await api(`/memories/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ state: 'ACTIVE' }),
+    });
     await loadMemories();
   };
 
@@ -231,6 +305,7 @@ export default function App() {
             [
               ['dashboard', 'Dashboard 总览'],
               ['memories', '我的记忆 (L1)'],
+              ['sessions', '会话提炼 (Sessions)'],
               ['lab', '检索实验室'],
               ['promote', '知识晋升'],
               ['embedding', 'Embedding 与索引'],
@@ -337,9 +412,13 @@ export default function App() {
                   <div>
                     <span className={`pill ${m.pool === 'L1-Personal' ? 'p-personal' : 'p-repo'}`}>{m.pool}</span>
                     <span className="pill p-team">{m.priority} · {m.trust}</span>
+                    {m.state === 'QUARANTINED' && <span className="pill" style={{ background: 'rgba(235,87,87,.2)', color: '#f59b9b' }}>已自动熔断隔离</span>}
                     <strong>{m.title}</strong>
                   </div>
                   <div className="row">
+                    <button className="secondary" onClick={() => handleFeedback(m.id, true)}>👍 {m.positiveFeedback || 0}</button>
+                    <button className="secondary" onClick={() => handleFeedback(m.id, false)}>👎 {m.negativeFeedback || 0}</button>
+                    {m.state === 'QUARANTINED' && <button className="primary" onClick={() => handleRestore(m.id)}>恢复激活</button>}
                     <button className="secondary" onClick={() => { setPromId(m.id); setPromTarget(m.pool === 'L1-Personal' ? 'L2-Team' : 'L2-Repo'); setTab('promote'); }}>晋升</button>
                     <button className="danger" onClick={() => handleDelete(m.id)}>删除</button>
                   </div>
@@ -349,6 +428,54 @@ export default function App() {
                 {m.solution && <p><b>解法：</b>{m.solution}</p>}
               </div>
             ))}
+          </section>
+        )}
+
+        {tab === 'sessions' && (
+          <section>
+            <h2>历史会话提炼（Retro-Distillation）</h2>
+            <p className="muted">粘贴任意历史 AI Coding 对话、排障日志或 Claude Code JSONL，一键提炼为结构化 L1 记忆；也可直接对本地已采集的 L0 会话重新提炼。</p>
+            <div className="card form-box">
+              <div className="form-grid">
+                <input value={retroName} onChange={(e) => setRetroName(e.target.value)} placeholder="会话名称（可选，如 fix-hikari-timeout）" />
+                <input value={retroRepo} onChange={(e) => setRetroRepo(e.target.value)} placeholder="关联仓库标识（可选，不填则沉淀为 L1-Personal）" />
+              </div>
+              <textarea
+                value={retroContent}
+                onChange={(e) => setRetroContent(e.target.value)}
+                placeholder={'粘贴历史对话 / 排障记录 / Claude Code .jsonl 内容...\n例：\nUser: 运行 cargo test 报错 E0382 borrow of moved value\n根因：session_id 被提前 move\nAssistant: 解法：改为 session_id.clone()'}
+                style={{ minHeight: 130 }}
+              />
+              <div className="row">
+                <button className="secondary" onClick={() => runRetroImport(false)}>预览提炼结果</button>
+                <button className="primary" onClick={() => runRetroImport(true)}>一键提炼并入库 L1</button>
+              </div>
+            </div>
+
+            {retroResult && (
+              <div className="card">
+                <h3>提炼结果（会话 {retroResult.sessionId} · 候选 {retroResult.proposals?.length || 0} 条 · 新入库 {retroResult.createdMemories?.length || 0} 条）</h3>
+                <pre>{JSON.stringify(retroResult, null, 2)}</pre>
+              </div>
+            )}
+
+            <h3>本地已采集的 L0 会话（{sessions.length}）</h3>
+            {sessions.map((s) => (
+              <div key={s.sessionId} className="card">
+                <div className="row spread">
+                  <div>
+                    <span className={`pill ${s.distilled ? 'p-team' : 'p-repo'}`}>{s.distilled ? '已提炼' : '待提炼'}</span>
+                    <strong>{s.sessionId}</strong>
+                    <span className="muted"> · {s.agentType} · {s.eventCount} 条事件 · {s.repoId || '跨仓'}</span>
+                  </div>
+                  <div className="row">
+                    <button className="secondary" onClick={() => distillRecordedSession(s.sessionId, false)}>预览</button>
+                    <button className="primary" onClick={() => distillRecordedSession(s.sessionId, true)}>提炼入库</button>
+                  </div>
+                </div>
+              </div>
+            ))}
+            {sessions.length === 0 && <div className="muted">暂无已采集 L0 会话，可在上方直接粘贴历史对话体验，或运行 `memoria distill --scan-claude`。</div>}
           </section>
         )}
 

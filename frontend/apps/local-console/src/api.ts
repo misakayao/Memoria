@@ -21,6 +21,8 @@ export interface MemoryUnit {
   priority: string;
   version: number;
   hitCount: number;
+  positiveFeedback: number;
+  negativeFeedback: number;
   createdAt: string;
   updatedAt: string;
 }
