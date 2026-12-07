@@ -1,6 +1,6 @@
 {
-  "version": "1.0",
-  "description": "知微 Memoria Golden Benchmark v1（覆盖隐式规范、版本演进、精确排障、冲突覆盖、隔离测试、负样本拒答 6 大题型）",
+  "version": "1.1",
+  "description": "知微 Memoria Golden Benchmark v1.1（18 条标准用例，覆盖隐式规范 25% / 版本演进 15% / 精确排障 20% / 冲突与符号 / 隔离测试 / 负样本拒答）",
   "seedMemories": [
     {
       "key": "hikari-v3",
@@ -34,6 +34,59 @@
       "solution": "先发版停止读写该列，下一个版本窗口再执行 DROP COLUMN",
       "pathGlobs": ["migrations/**"],
       "techStack": ["postgres"]
+    },
+    {
+      "key": "react-v18-effect",
+      "pool": "L1-Personal",
+      "memoryType": "EXPERIENCE",
+      "title": "React 18 StrictMode useEffect 执行两次",
+      "problem": "开发模式下 useEffect 触发两次重复请求",
+      "solution": "在 effect 返回 cleanup 函数并使用 AbortController 取消前一次请求",
+      "symbols": ["useEffect", "AbortController"],
+      "techStack": ["react@18"]
+    },
+    {
+      "key": "grpc-deadline",
+      "pool": "L1-Repo",
+      "memoryType": "CONVENTION",
+      "repoId": "github.com/acme/pay-service",
+      "title": "支付服务 gRPC 调用必须显式设置 Deadline",
+      "problem": "上游无超时调用导致线程耗尽雪崩",
+      "solution": "所有 PaymentClient 调用必须传递 context.WithTimeout <= 3s",
+      "symbols": ["PaymentClient"],
+      "pathGlobs": ["src/rpc/**"],
+      "techStack": ["go"]
+    },
+    {
+      "key": "ora-01017",
+      "pool": "L1-Personal",
+      "memoryType": "TROUBLESHOOTING",
+      "title": "Oracle ORA-01017 密码大小写敏感",
+      "problem": "升级驱动后连接 Oracle 报错 ORA-01017 invalid username/password",
+      "solution": "检查 SEC_CASE_SENSITIVE_LOGON 参数并核对连接串密码大小写",
+      "errorCodes": ["ORA-01017"],
+      "techStack": ["java"]
+    },
+    {
+      "key": "ts-2345-null",
+      "pool": "L1-Personal",
+      "memoryType": "TROUBLESHOOTING",
+      "title": "TypeScript TS2345 strictNullChecks 类型收窄",
+      "problem": "Argument of type string | undefined is not assignable (TS2345)",
+      "solution": "先做非空守卫或使用 ?? 提供默认值，禁止滥用非空断言 !",
+      "errorCodes": ["TS2345"],
+      "techStack": ["typescript@5"]
+    },
+    {
+      "key": "redis-hotkey",
+      "pool": "L1-Repo",
+      "memoryType": "EXPERIENCE",
+      "repoId": "github.com/acme/order-service",
+      "title": "热点商品 Redis Key 打满单分片",
+      "problem": "大促期间热点 SKU 查询导致 Redis 单分片 CPU 100%",
+      "solution": "启用本地 Caffeine 二级缓存（TTL 5s）并加随机抖动防止雪崩",
+      "pathGlobs": ["src/cache/**"],
+      "techStack": ["spring-boot@3"]
     }
   ],
   "cases": [
@@ -86,6 +139,75 @@
       "repoId": "github.com/acme/order-service",
       "techStack": ["rust"],
       "query": "今天中午吃什么红烧肉菜谱",
+      "expectedHitTitles": []
+    },
+    {
+      "id": "GB-007",
+      "category": "exact_troubleshooting",
+      "repoId": "github.com/acme/order-service",
+      "techStack": ["java"],
+      "query": "连接数据库报错 ORA-01017",
+      "expectedHitTitles": ["Oracle ORA-01017 密码大小写敏感"]
+    },
+    {
+      "id": "GB-008",
+      "category": "exact_troubleshooting",
+      "repoId": "github.com/acme/web-app",
+      "techStack": ["typescript@5.4"],
+      "query": "TS2345 undefined not assignable",
+      "expectedHitTitles": ["TypeScript TS2345 strictNullChecks 类型收窄"]
+    },
+    {
+      "id": "GB-009",
+      "category": "version_evolution",
+      "repoId": "github.com/acme/web-app",
+      "techStack": ["react@17"],
+      "query": "useEffect 重复请求 AbortController",
+      "expectedHitTitles": [],
+      "expectedFilteredStage": "VERSION"
+    },
+    {
+      "id": "GB-010",
+      "category": "implicit_convention",
+      "repoId": "github.com/acme/pay-service",
+      "filePath": "src/rpc/pay_client.go",
+      "techStack": ["go"],
+      "query": "新增 PaymentClient 远程调用",
+      "expectedHitTitles": ["支付服务 gRPC 调用必须显式设置 Deadline"]
+    },
+    {
+      "id": "GB-011",
+      "category": "isolation",
+      "repoId": "github.com/acme/order-service",
+      "filePath": "src/rpc/pay_client.go",
+      "techStack": ["go"],
+      "query": "新增 PaymentClient 远程调用",
+      "expectedHitTitles": [],
+      "expectedFilteredStage": "SCOPE"
+    },
+    {
+      "id": "GB-012",
+      "category": "implicit_convention",
+      "repoId": "github.com/acme/order-service",
+      "filePath": "src/cache/sku_cache.java",
+      "techStack": ["spring-boot@3.2"],
+      "query": "大促热点 SKU Redis 缓存优化",
+      "expectedHitTitles": ["热点商品 Redis Key 打满单分片"]
+    },
+    {
+      "id": "GB-013",
+      "category": "negative_abstention",
+      "repoId": "github.com/acme/order-service",
+      "techStack": ["python"],
+      "query": "周末北京天气预报和登山路线推荐",
+      "expectedHitTitles": []
+    },
+    {
+      "id": "GB-014",
+      "category": "negative_abstention",
+      "repoId": "github.com/acme/pay-service",
+      "techStack": ["go"],
+      "query": "请帮我写一首关于春天的五言绝句",
       "expectedHitTitles": []
     }
   ]

@@ -5,6 +5,7 @@
 //! - L2-Repo / L2-Team / L3-Org 共享知识存储、混合检索与 Canary 灰度
 //! - PromotionPackage 双重聚类、DLP 复检、审批与全链路审计
 
+mod auth;
 mod jwt;
 
 use std::net::SocketAddr;
@@ -69,6 +70,18 @@ struct Args {
     oidc_jwks_url: Option<String>,
     #[arg(long, env = "MEMORIA_OIDC_AUDIENCE")]
     oidc_audience: Option<String>,
+    /// 启用网关信任头认证（适配 Kong/APISIX/Nginx/自研 SSO 网关）
+    #[arg(long, env = "MEMORIA_TRUST_AUTH_HEADER", default_value_t = false)]
+    trust_auth_header: bool,
+    #[arg(long, env = "MEMORIA_AUTH_USER_HEADER", default_value = "x-auth-user")]
+    auth_user_header: String,
+    #[arg(long, env = "MEMORIA_GATEWAY_SECRET")]
+    gateway_secret: Option<String>,
+    /// 通用企业用户中心 Introspection Webhook 地址（POST {token} -> {active, sub, email, groups}）
+    #[arg(long, env = "MEMORIA_AUTH_INTROSPECT_URL")]
+    auth_introspect_url: Option<String>,
+    #[arg(long, env = "MEMORIA_AUTH_INTROSPECT_SECRET")]
+    auth_introspect_secret: Option<String>,
     /// 服务端统一 Embedding 服务地址（OpenAI 兼容 /v1）
     #[arg(long, env = "MEMORIA_EMBEDDING_URL")]
     embedding_url: Option<String>,
@@ -84,7 +97,7 @@ struct ServerState {
     store: EnterpriseStore,
     postgres: Option<PostgresBackend>,
     embedder: Arc<EmbeddingWorker>,
-    oidc: Option<Arc<jwt::OidcJwksVerifier>>,
+    auth_chain: Arc<auth::AuthChain>,
     jwt_secret: String,
     dev_auth: bool,
     started_at: chrono::DateTime<Utc>,
@@ -150,20 +163,36 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let oidc = if args.oidc_issuer.is_some() || args.oidc_jwks_url.is_some() {
+    let mut providers: Vec<Arc<dyn auth::IdentityProvider>> = Vec::new();
+    if args.trust_auth_header {
+        providers.push(Arc::new(auth::TrustedHeaderProvider {
+            user_header: args.auth_user_header,
+            email_header: "x-auth-email".into(),
+            groups_header: "x-auth-groups".into(),
+            gateway_secret: args.gateway_secret,
+        }));
+    }
+    if args.oidc_issuer.is_some() || args.oidc_jwks_url.is_some() {
         match jwt::OidcJwksVerifier::from_config(args.oidc_issuer, args.oidc_jwks_url, args.oidc_audience) {
-            Ok(v) => {
-                tracing::info!("OIDC RS256 JWKS verifier enabled");
-                Some(Arc::new(v))
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "OIDC JWKS init failed");
-                None
-            }
+            Ok(v) => providers.push(Arc::new(auth::OidcJwksProvider {
+                verifier: Arc::new(v),
+            })),
+            Err(e) => tracing::error!(error = %e, "OIDC JWKS init failed"),
         }
-    } else {
-        None
-    };
+    }
+    if let Some(url) = args.auth_introspect_url.filter(|s| !s.trim().is_empty()) {
+        providers.push(Arc::new(auth::IntrospectionProvider {
+            endpoint: url,
+            client_secret: args.auth_introspect_secret,
+        }));
+    }
+    if args.dev_auth || providers.is_empty() {
+        providers.push(Arc::new(auth::Hs256JwtProvider {
+            secret: args.jwt_secret.clone(),
+        }));
+    }
+    let auth_chain = Arc::new(auth::AuthChain::new(providers));
+    tracing::info!(providers = ?auth_chain.provider_names(), "authentication chain initialized");
 
     let embedder = if let Some(url) = args.embedding_url.filter(|s| !s.trim().is_empty()) {
         tracing::info!(url = %url, model = %args.embedding_model, "using OpenAI-compatible server embedder");
@@ -185,7 +214,7 @@ async fn main() -> anyhow::Result<()> {
         store,
         postgres,
         embedder,
-        oidc,
+        auth_chain,
         jwt_secret: args.jwt_secret,
         dev_auth: args.dev_auth,
         started_at: Utc::now(),
@@ -284,40 +313,37 @@ fn build_router(state: Arc<ServerState>, console_dir: Option<PathBuf>) -> Router
     app
 }
 
-/// JWT 认证中间件：优先 OIDC RS256 JWKS 校验，开发模式下兼容 HS256。
+/// 统一可插拔认证中间件（支持网关透传 / OIDC JWKS / Introspection Webhook / HS256 JWT + JIT 用户同步）。
 async fn jwt_auth(
     State(st): State<Arc<ServerState>>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let token = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?
-        .to_string();
+    let headers = req.headers().clone();
+    let chain = st.auth_chain.clone();
+    let identity = tokio::task::spawn_blocking(move || chain.authenticate(&headers))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-    let claims = if let Some(oidc) = st.oidc.clone() {
-        let tok_c = token.clone();
-        match tokio::task::spawn_blocking(move || oidc.verify_rs256(&tok_c))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-        {
-            Some(c) => c,
-            None if st.dev_auth => {
-                jwt::verify_hs256(&token, &st.jwt_secret).map_err(|_| StatusCode::UNAUTHORIZED)?
-            }
-            None => return Err(StatusCode::UNAUTHORIZED),
-        }
-    } else {
-        jwt::verify_hs256(&token, &st.jwt_secret).map_err(|_| StatusCode::UNAUTHORIZED)?
-    };
+    // JIT 用户同步：首次认证通过的外部用户自动落库
+    let _ = st.store.upsert_user(&User {
+        id: identity.user_id.clone(),
+        email: identity
+            .email
+            .clone()
+            .unwrap_or_else(|| format!("{}@external.local", identity.user_id)),
+        display_name: identity
+            .display_name
+            .clone()
+            .unwrap_or_else(|| identity.user_id.clone()),
+        status: EntityStatus::Active,
+        created_at: Utc::now(),
+    });
 
     let principal = st
         .store
-        .load_principal(&claims.sub)
+        .load_principal(&identity.user_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     req.extensions_mut().insert(principal);
     Ok(next.run(req).await)
@@ -335,7 +361,7 @@ async fn health(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
         "version": brand::VERSION,
         "postgresEnabled": st.postgres.is_some(),
         "postgresHealthy": pg_ok,
-        "oidcEnabled": st.oidc.is_some(),
+        "authProviders": st.auth_chain.provider_names(),
         "startedAt": st.started_at,
     }))
 }

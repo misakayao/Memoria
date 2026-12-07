@@ -30,7 +30,7 @@ use memoria_core::{
 };
 use memoria_distill::llm::{ActiveExtractor, LlmExtractor, LlmExtractorConfig};
 use memoria_distill::{DistillOp, MemoryExtractor, RuleExtractor};
-use memoria_embedding::{EmbeddingConfig, EmbeddingWorker};
+use memoria_embedding::{EmbeddingConfig, EmbeddingWorker, HttpReranker, Reranker};
 use memoria_governance::{evaluate_promotion, PromotionPolicy, PromotionStage};
 use memoria_retrieval::{RetrievalContext, RetrievalEngine};
 use memoria_security::sanitize;
@@ -94,6 +94,13 @@ struct Args {
     embedding_api_key: Option<String>,
     #[arg(long, env = "MEMORIA_EMBEDDING_DIM")]
     embedding_dim: Option<usize>,
+    /// 可选：语义精排服务地址（BGE-Reranker / vLLM / Cohere 兼容 /rerank，启用 Enhanced 模式）
+    #[arg(long, env = "MEMORIA_RERANKER_URL")]
+    reranker_url: Option<String>,
+    #[arg(long, env = "MEMORIA_RERANKER_MODEL", default_value = "bge-reranker-v2-m3")]
+    reranker_model: String,
+    #[arg(long, env = "MEMORIA_RERANKER_API_KEY")]
+    reranker_api_key: Option<String>,
     /// 可选：LLM 记忆提取器地址（OpenAI 兼容 /v1）
     #[arg(long, env = "MEMORIA_LLM_URL")]
     llm_url: Option<String>,
@@ -111,6 +118,7 @@ struct Args {
 pub(crate) struct AppState {
     pub(crate) store: LocalStore,
     pub(crate) embedder: Arc<EmbeddingWorker>,
+    pub(crate) reranker: Option<Arc<dyn Reranker>>,
     pub(crate) extractor: ActiveExtractor,
     pub(crate) remote: Option<RemoteClient>,
     pub(crate) org_id: Option<String>,
@@ -241,9 +249,22 @@ async fn main() -> anyhow::Result<()> {
         _ => None,
     };
 
+    let reranker: Option<Arc<dyn Reranker>> = args
+        .reranker_url
+        .filter(|s| !s.trim().is_empty())
+        .map(|url| {
+            tracing::info!(url = %url, model = %args.reranker_model, "Enhanced mode: HTTP Reranker enabled");
+            Arc::new(HttpReranker {
+                url,
+                model: args.reranker_model,
+                api_key: args.reranker_api_key,
+            }) as Arc<dyn Reranker>
+        });
+
     let state = Arc::new(AppState {
         store,
         embedder: embedder.clone(),
+        reranker,
         extractor,
         remote,
         org_id: args.org_id,
@@ -656,7 +677,8 @@ async fn retrieve_memories(
     enrich_context(&mut ctx);
     let st2 = st.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let engine = RetrievalEngine::new(&st2.store, Some(st2.embedder.as_ref()));
+        let engine = RetrievalEngine::new(&st2.store, Some(st2.embedder.as_ref()))
+            .with_reranker(st2.reranker.as_deref());
         let mut res = engine.retrieve(&st2.user_id, &ctx)?;
         // 联合远程 L2/L3 检索（超时或不可用时自动降级为仅 L1）
         if let (Some(remote), Some(org_id)) = (&st2.remote, &st2.org_id) {
@@ -725,7 +747,8 @@ async fn explain_search(
     enrich_context(&mut ctx);
     let st2 = st.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let engine = RetrievalEngine::new(&st2.store, Some(st2.embedder.as_ref()));
+        let engine = RetrievalEngine::new(&st2.store, Some(st2.embedder.as_ref()))
+            .with_reranker(st2.reranker.as_deref());
         engine.retrieve(&st2.user_id, &ctx)
     })
     .await

@@ -7,7 +7,7 @@ use chrono::Utc;
 use memoria_core::text::{tokenize_for_index, tokenize_for_query};
 use memoria_core::util::{estimate_tokens, new_id};
 use memoria_core::{MemoryRelation, MemoryUnit, Pool, RelationKind};
-use memoria_embedding::{cosine, EmbeddingWorker};
+use memoria_embedding::{cosine, EmbeddingWorker, Reranker};
 use memoria_governance::{memory_value, resolve_conflicts, ConflictOutcome, Contender};
 use serde::Serialize;
 use thiserror::Error;
@@ -138,6 +138,7 @@ pub struct RetrievalResult {
 pub struct RetrievalEngine<'a> {
     corpus: &'a dyn MemoryCorpus,
     embedder: Option<&'a EmbeddingWorker>,
+    reranker: Option<&'a dyn Reranker>,
     config: RetrievalConfig,
 }
 
@@ -146,8 +147,14 @@ impl<'a> RetrievalEngine<'a> {
         Self {
             corpus,
             embedder,
+            reranker: None,
             config: RetrievalConfig::default(),
         }
+    }
+
+    pub fn with_reranker(mut self, reranker: Option<&'a dyn Reranker>) -> Self {
+        self.reranker = reranker;
+        self
     }
 
     pub fn with_config(mut self, config: RetrievalConfig) -> Self {
@@ -363,6 +370,38 @@ impl<'a> RetrievalEngine<'a> {
         let mut ranked: Vec<(&MemoryUnit, f64, Vec<String>)> =
             survivors.into_iter().filter(|s| kept.contains(&s.0.id)).collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        // ---------- 可选 Reranker（Enhanced 模式：对 Top-20 进行二次精排，失败回退 RRF）----------
+        if let Some(rr) = self.reranker {
+            if ranked.len() > 1 && !query_text.trim().is_empty() {
+                let top_n = ranked.len().min(20);
+                let docs: Vec<String> = ranked[..top_n]
+                    .iter()
+                    .map(|(m, _, _)| m.canonical_text())
+                    .collect();
+                match rr.rerank(&query_text, &docs) {
+                    Ok(order) if !order.is_empty() => {
+                        let mut reordered = Vec::with_capacity(ranked.len());
+                        let mut used_idx = HashSet::new();
+                        for (idx, rr_score) in order {
+                            if idx < top_n && used_idx.insert(idx) {
+                                let (m, old_s, mut r) = ranked[idx].clone();
+                                r.push(format!("Reranker 精排 {rr_score:.2}"));
+                                reordered.push((m, 0.7 * rr_score + 0.3 * old_s, r));
+                            }
+                        }
+                        for (i, item) in ranked.into_iter().enumerate() {
+                            if !used_idx.contains(&i) {
+                                reordered.push(item);
+                            }
+                        }
+                        ranked = reordered;
+                    }
+                    Ok(_) => {}
+                    Err(e) => degraded.push(format!("Reranker 不可用，已回退 RRF：{e}")),
+                }
+            }
+        }
 
         // ---------- Token Budget ----------
         let overhead = estimate_tokens(&header()) + estimate_tokens(&footer());

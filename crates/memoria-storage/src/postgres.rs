@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use memoria_core::text::tokenize_for_index;
 use memoria_core::MemoryUnit;
+use memoria_distill::skill::SkillAsset;
+use memoria_organization::{AuditLog, EntityStatus, Organization, Team, User};
 use tokio_postgres::{Client, NoTls};
 
 const PG_INIT_SQL: &str = include_str!("../../../migrations/postgres/0001_enterprise_init.sql");
@@ -38,6 +40,108 @@ impl PostgresBackend {
 
     pub async fn ping(&self) -> bool {
         self.client.simple_query("SELECT 1").await.is_ok()
+    }
+
+    pub async fn upsert_user(&self, u: &User) -> Result<(), String> {
+        self.client
+            .execute(
+                "INSERT INTO users (id, email, display_name, status, created_at)
+                 VALUES ($1,$2,$3,$4,$5)
+                 ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name, status = excluded.status",
+                &[&u.id, &u.email, &u.display_name, &u.status.as_str(), &u.created_at],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn create_org(&self, org: &Organization) -> Result<(), String> {
+        self.client
+            .execute(
+                "INSERT INTO organizations (id, name, code, status, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING",
+                &[&org.id, &org.name, &org.code, &org.status.as_str(), &org.created_at],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn list_orgs(&self) -> Result<Vec<Organization>, String> {
+        let rows = self
+            .client
+            .query("SELECT id, name, code, status, created_at FROM organizations ORDER BY created_at DESC", &[])
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Organization {
+                id: r.get(0),
+                name: r.get(1),
+                code: r.get(2),
+                status: if r.get::<_, String>(3) == "DISABLED" {
+                    EntityStatus::Disabled
+                } else {
+                    EntityStatus::Active
+                },
+                created_at: r.get(4),
+            })
+            .collect())
+    }
+
+    pub async fn create_team(&self, team: &Team) -> Result<(), String> {
+        self.client
+            .execute(
+                "INSERT INTO teams (id, organization_id, name, code, status, created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING",
+                &[&team.id, &team.organization_id, &team.name, &team.code, &team.status.as_str(), &team.created_at],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn record_audit(&self, log: &AuditLog) -> Result<(), String> {
+        self.client
+            .execute(
+                "INSERT INTO audit_logs (id, actor_user_id, organization_id, action, resource_type, resource_id, detail, created_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+                &[
+                    &log.id,
+                    &log.actor_user_id,
+                    &log.organization_id,
+                    &log.action,
+                    &log.resource_type,
+                    &log.resource_id,
+                    &log.detail,
+                    &log.created_at,
+                ],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn save_skill(&self, skill: &SkillAsset) -> Result<(), String> {
+        let body = serde_json::to_value(skill).map_err(|e| e.to_string())?;
+        self.client
+            .execute(
+                "INSERT INTO skills (id, slug, organization_id, team_id, source_memory_id, status, body, created_at, updated_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                 ON CONFLICT(id) DO UPDATE SET status = excluded.status, body = excluded.body, updated_at = excluded.updated_at",
+                &[
+                    &skill.id,
+                    &skill.slug,
+                    &skill.organization_id.as_deref().unwrap_or(""),
+                    &skill.team_id,
+                    &skill.source_memory_id,
+                    &skill.status,
+                    &body,
+                    &skill.created_at,
+                    &skill.updated_at,
+                ],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// 写入或更新共享记忆（含 `tsvector` 与 `pgvector` 向量列）。

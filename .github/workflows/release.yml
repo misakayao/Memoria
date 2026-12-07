@@ -1,0 +1,69 @@
+name: Release Bundles
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            ext: .exe
+          - os: ubuntu-latest
+            target: linux-x64
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build Frontend Consoles
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+
+      - name: Build Rust Release Binaries
+        run: cargo build --release --workspace
+
+      - name: Package Archive (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/memoria-linux-x64/frontend/apps/local-console/dist
+          mkdir -p dist/memoria-linux-x64/frontend/apps/enterprise-console/dist
+          cp target/release/memoria target/release/memoria-daemon target/release/memoria-server dist/memoria-linux-x64/
+          cp -r frontend/apps/local-console/dist/* dist/memoria-linux-x64/frontend/apps/local-console/dist/
+          cp -r frontend/apps/enterprise-console/dist/* dist/memoria-linux-x64/frontend/apps/enterprise-console/dist/
+          cp README.md dist/memoria-linux-x64/
+          tar -czf memoria-linux-x64.tar.gz -C dist memoria-linux-x64
+
+      - name: Package Archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/memoria-windows-x64/frontend/apps/local-console/dist | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/memoria-windows-x64/frontend/apps/enterprise-console/dist | Out-Null
+          Copy-Item target/release/memoria.exe,target/release/memoria-daemon.exe,target/release/memoria-server.exe dist/memoria-windows-x64/
+          Copy-Item -Recurse frontend/apps/local-console/dist/* dist/memoria-windows-x64/frontend/apps/local-console/dist/
+          Copy-Item -Recurse frontend/apps/enterprise-console/dist/* dist/memoria-windows-x64/frontend/apps/enterprise-console/dist/
+          Copy-Item README.md,scripts/fetch-local-model.ps1 dist/memoria-windows-x64/
+          Compress-Archive -Path dist/memoria-windows-x64/* -DestinationPath memoria-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: memoria-${{ matrix.target }}
+          path: |
+            memoria-linux-x64.tar.gz
+            memoria-windows-x64.zip
