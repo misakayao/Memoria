@@ -1,0 +1,21 @@
+[package]
+name = "memoria-cli"
+description = "知微 Memoria CLI 与 Claude Code Hooks 无感适配器"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "memoria"
+path = "src/main.rs"
+
+[dependencies]
+memoria-core.workspace = true
+memoria-context.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+ureq.workspace = true
+anyhow.workspace = true

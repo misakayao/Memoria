@@ -1,0 +1,855 @@
+//! 知微 Memoria Local Memory Daemon
+//!
+//! - 仅监听 127.0.0.1
+//! - 随机访问令牌 + Host/Origin 校验 + CSP
+//! - 本地 SQLite + FTS5 + Embedding Worker
+//! - 静态托管 React 管理端（若尚未构建则自动使用内置个人记忆中心页面）
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use clap::Parser;
+use memoria_context::extract_error_codes;
+use memoria_core::brand;
+use memoria_core::evidence::{contributor_hash, independence_key};
+use memoria_core::util::new_id;
+use memoria_core::{
+    AgentEvent, EventType, EvidenceRecord, EvidenceSource, MemoryDraft, MemoryPatch, MemoryType,
+    MemoryUnit, Pool, VerificationStatus,
+};
+use memoria_distill::{DistillOp, MemoryExtractor, RuleExtractor};
+use memoria_embedding::EmbeddingWorker;
+use memoria_governance::{evaluate_promotion, PromotionPolicy, PromotionStage};
+use memoria_retrieval::{RetrievalContext, RetrievalEngine};
+use memoria_security::sanitize;
+use memoria_storage::{LocalStore, MemoryFilter, PromotionRecord};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeaderLayer;
+
+const FALLBACK_CONSOLE_HTML: &str = include_str!("console_fallback.html");
+
+#[derive(Parser, Debug)]
+#[command(name = "memoria-daemon", about = "知微 Memoria Local Memory Daemon")]
+struct Args {
+    /// Loopback 端口（默认 3721）
+    #[arg(long, env = "MEMORIA_PORT", default_value_t = 3721)]
+    port: u16,
+    /// 数据目录（默认 %LOCALAPPDATA%/Memoria）
+    #[arg(long, env = "MEMORIA_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// 当前本地用户标识
+    #[arg(long, env = "MEMORIA_USER_ID")]
+    user_id: Option<String>,
+    /// 固定访问令牌（不指定时自动生成随机令牌）
+    #[arg(long, env = "MEMORIA_TOKEN")]
+    token: Option<String>,
+    /// 禁用 Embedding（轻量模式）
+    #[arg(long, env = "MEMORIA_LITE", default_value_t = false)]
+    lite: bool,
+    /// React 构建产物目录（frontend/apps/local-console/dist）
+    #[arg(long, env = "MEMORIA_CONSOLE_DIR")]
+    console_dir: Option<PathBuf>,
+}
+
+struct AppState {
+    store: LocalStore,
+    embedder: Arc<EmbeddingWorker>,
+    extractor: RuleExtractor,
+    user_id: String,
+    token: String,
+    port: u16,
+    started_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DaemonInfoFile {
+    pid: u32,
+    port: u16,
+    url: String,
+    console_url: String,
+    token: String,
+    user_id: String,
+    started_at: chrono::DateTime<Utc>,
+}
+
+struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn bad(msg: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, msg.into())
+    }
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self(StatusCode::NOT_FOUND, msg.into())
+    }
+    fn internal(e: impl std::fmt::Display) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Memoria")
+}
+
+fn default_user_id() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "local-dev".into())
+}
+
+fn random_token() -> String {
+    let mut bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "memoria_daemon=info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    std::fs::create_dir_all(&data_dir)?;
+    let db_path = data_dir.join("local-memory.db");
+    let store = LocalStore::open(&db_path)?;
+    let embedder = Arc::new(EmbeddingWorker::builtin(!args.lite));
+    let user_id = args.user_id.unwrap_or_else(default_user_id);
+    let token = args.token.unwrap_or_else(random_token);
+
+    let state = Arc::new(AppState {
+        store,
+        embedder: embedder.clone(),
+        extractor: RuleExtractor::new(),
+        user_id: user_id.clone(),
+        token: token.clone(),
+        port: args.port,
+        started_at: Utc::now(),
+    });
+
+    // 定时空闲卸载 Embedding 模型（资源控制）
+    let emb_bg = embedder.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            if emb_bg.maybe_unload() {
+                tracing::info!("embedding model unloaded after idle timeout");
+            }
+        }
+    });
+
+    // 写入 daemon.json 供 CLI 与本地控制台发现
+    let info = DaemonInfoFile {
+        pid: std::process::id(),
+        port: args.port,
+        url: format!("http://127.0.0.1:{}", args.port),
+        console_url: format!("http://127.0.0.1:{}/memory#token={}", args.port, token),
+        token: token.clone(),
+        user_id,
+        started_at: state.started_at,
+    };
+    let info_path = data_dir.join("daemon.json");
+    std::fs::write(&info_path, serde_json::to_string_pretty(&info)?)?;
+
+    // 受保护的 Local API
+    let protected_api = Router::new()
+        .route("/dashboard", get(get_dashboard))
+        .route("/memories", get(list_memories).post(create_memory))
+        .route(
+            "/memories/{id}",
+            get(get_memory).patch(patch_memory).delete(delete_memory),
+        )
+        .route("/memories/{id}/evidence", post(add_evidence))
+        .route("/retrieve", post(retrieve_memories))
+        .route("/search/explain", post(explain_search))
+        .route("/events", post(ingest_event))
+        .route("/embedding/status", get(embedding_status))
+        .route("/embedding/config", patch(update_embedding_config))
+        .route("/index/rebuild", post(rebuild_index))
+        .route("/promotions", get(list_promotions).post(create_promotion))
+        .route("/promotions/preview", post(preview_promotion))
+        .route("/sync/status", get(sync_status))
+        .route("/privacy/export", get(export_privacy))
+        .route("/privacy/purge-events", post(purge_events))
+        .route_layer(middleware::from_fn_with_state(state.clone(), auth_guard));
+
+    let console_dist = args
+        .console_dir
+        .or_else(|| {
+            let p = PathBuf::from("frontend/apps/local-console/dist");
+            p.join("index.html").is_file().then_some(p)
+        });
+
+    let mut app = Router::new()
+        .route("/local/v1/daemon/health", get(health))
+        .nest("/local/v1", protected_api)
+        .with_state(state);
+
+    if let Some(dir) = console_dist {
+        tracing::info!(path = %dir.display(), "serving built React console at /memory");
+        app = app.nest_service("/memory", ServeDir::new(dir));
+    } else {
+        app = app.route("/memory", get(|| async { Html(FALLBACK_CONSOLE_HTML) }));
+    }
+
+    let csp = HeaderValue::from_static(
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+    );
+    let app = app
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CONTENT_SECURITY_POLICY,
+            csp,
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ));
+
+    // 仅监听 127.0.0.1（禁止暴露局域网）
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(
+        "{} ({}) Local Daemon started on http://127.0.0.1:{}",
+        brand::PRODUCT_NAME_ZH,
+        brand::PRODUCT_NAME_EN,
+        args.port
+    );
+    tracing::info!("Personal Memory Console: http://127.0.0.1:{}/memory#token={}", args.port, token);
+    tracing::info!("Data dir: {}", data_dir.display());
+
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// 鉴权 + Host/Origin 校验（防 CSRF 与 DNS Rebinding）。
+async fn auth_guard(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if let Some(host) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let allowed = [
+            format!("127.0.0.1:{}", st.port),
+            format!("localhost:{}", st.port),
+            format!("[::1]:{}", st.port),
+        ];
+        if !allowed.iter().any(|a| a.eq_ignore_ascii_case(host)) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let allowed = [
+            format!("http://127.0.0.1:{}", st.port),
+            format!("http://localhost:{}", st.port),
+            format!("http://[::1]:{}", st.port),
+        ];
+        if !allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    let auth = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if auth != Some(st.token.as_str()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(req).await)
+}
+
+async fn health(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "product": brand::PRODUCT_NAME_ZH,
+        "name": brand::PRODUCT_NAME_EN,
+        "fullName": brand::PRODUCT_FULL_NAME,
+        "slogan": brand::SLOGAN_ZH,
+        "version": brand::VERSION,
+        "startedAt": st.started_at,
+    }))
+}
+
+async fn get_dashboard(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let stats = tokio::task::spawn_blocking(move || st2.store.dashboard_stats(&st2.user_id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "brand": {
+            "nameZh": brand::PRODUCT_NAME_ZH,
+            "nameEn": brand::PRODUCT_NAME_EN,
+            "slogan": brand::SLOGAN_ZH,
+            "philosophy": brand::PHILOSOPHY_ZH,
+        },
+        "stats": stats,
+        "embedding": st.embedder.status(),
+        "serverConnected": false,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListParams {
+    pool: Option<String>,
+    repo_id: Option<String>,
+    #[serde(rename = "type")]
+    memory_type: Option<String>,
+    state: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_memories(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<ListParams>,
+) -> Result<impl IntoResponse, ApiError> {
+    let filter = MemoryFilter {
+        pool: q.pool.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok()),
+        repo_id: q.repo_id.filter(|s| !s.is_empty()),
+        memory_type: q.memory_type.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok()),
+        state: q.state.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok()),
+        query: q.q,
+        limit: q.limit,
+        offset: q.offset,
+    };
+    let st2 = st.clone();
+    let list = tokio::task::spawn_blocking(move || st2.store.list_memories(&st2.user_id, &filter))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(list))
+}
+
+async fn create_memory(
+    State(st): State<Arc<AppState>>,
+    Json(draft): Json<MemoryDraft>,
+) -> Result<impl IntoResponse, ApiError> {
+    let unit = draft
+        .into_unit(&st.user_id)
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    let st2 = st.clone();
+    let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<MemoryUnit> {
+        st2.store.upsert_memory(&unit)?;
+        st2.store.log_lifecycle(&unit.id, None, unit.state, "created")?;
+        maybe_index_vector(&st2, &unit);
+        Ok(unit)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn get_memory(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let id2 = id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let m = st2.store.get_memory(&st2.user_id, &id2)?;
+        let versions = st2.store.list_versions(&id2)?;
+        let evidence = st2.store.list_evidence(&id2)?;
+        Ok::<_, memoria_storage::StorageError>((m, versions, evidence))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    let Some(memory) = res.0 else {
+        return Err(ApiError::not_found(format!("memory {id} not found")));
+    };
+    Ok(Json(json!({
+        "memory": memory,
+        "versions": res.1,
+        "evidence": res.2,
+    })))
+}
+
+async fn patch_memory(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(patch): Json<MemoryPatch>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let updated = tokio::task::spawn_blocking(move || -> Result<MemoryUnit, ApiError> {
+        let Some(mut m) = st2
+            .store
+            .get_memory(&st2.user_id, &id)
+            .map_err(ApiError::internal)?
+        else {
+            return Err(ApiError::not_found(format!("memory {id} not found")));
+        };
+        let old_state = m.state;
+        let changed = m.apply_patch(patch).map_err(|e| ApiError::bad(e.to_string()))?;
+        st2.store.upsert_memory(&m).map_err(ApiError::internal)?;
+        if m.state != old_state {
+            let _ = st2
+                .store
+                .log_lifecycle(&m.id, Some(old_state), m.state, "patched");
+        }
+        if changed {
+            maybe_index_vector(&st2, &m);
+        }
+        Ok(m)
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    Ok(Json(updated))
+}
+
+async fn delete_memory(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let ok = tokio::task::spawn_blocking(move || st2.store.delete_memory(&st2.user_id, &id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    if !ok {
+        return Err(ApiError::not_found("memory not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddEvidenceReq {
+    source_type: EvidenceSource,
+    source_id: String,
+    task_id: Option<String>,
+    verification_status: Option<VerificationStatus>,
+    summary: Option<String>,
+}
+
+async fn add_evidence(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<AddEvidenceReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let ev = tokio::task::spawn_blocking(move || -> Result<EvidenceRecord, ApiError> {
+        let Some(mut m) = st2
+            .store
+            .get_memory(&st2.user_id, &id)
+            .map_err(ApiError::internal)?
+        else {
+            return Err(ApiError::not_found("memory not found"));
+        };
+        let c_hash = contributor_hash(&st2.user_id, "local");
+        let task_id = req.task_id.unwrap_or_else(new_id);
+        let ik = independence_key(&c_hash, &task_id, req.source_type, &req.source_id);
+        let status = req.verification_status.unwrap_or(VerificationStatus::Pass);
+        let ev = EvidenceRecord {
+            id: new_id(),
+            memory_id: m.id.clone(),
+            organization_id: None,
+            team_id: None,
+            repo_id: m.scope.repo_id.clone(),
+            contributor_hash: c_hash,
+            task_id,
+            source_type: req.source_type,
+            source_id: req.source_id,
+            source_version: None,
+            independence_key: ik,
+            verification_status: status,
+            summary: req.summary,
+            verified_at: (status == VerificationStatus::Pass).then(Utc::now),
+            created_at: Utc::now(),
+        };
+        st2.store.add_evidence(&ev).map_err(ApiError::internal)?;
+        if !m.evidence_refs.contains(&ev.id) {
+            m.evidence_refs.push(ev.id.clone());
+        }
+        if status == VerificationStatus::Pass && m.trust < memoria_core::TrustLevel::Observed {
+            m.trust = memoria_core::TrustLevel::Observed;
+        }
+        st2.store.upsert_memory(&m).map_err(ApiError::internal)?;
+        Ok(ev)
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    Ok((StatusCode::CREATED, Json(ev)))
+}
+
+async fn retrieve_memories(
+    State(st): State<Arc<AppState>>,
+    Json(mut ctx): Json<RetrievalContext>,
+) -> Result<impl IntoResponse, ApiError> {
+    enrich_context(&mut ctx);
+    let st2 = st.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let engine = RetrievalEngine::new(&st2.store, Some(st2.embedder.as_ref()));
+        let res = engine.retrieve(&st2.user_id, &ctx)?;
+        let hit_ids: Vec<String> = res.items.iter().map(|i| i.memory.id.clone()).collect();
+        let _ = st2.store.record_hits(&st2.user_id, &hit_ids);
+        let _ = st2.store.log_retrieval(
+            &res.trace_id,
+            &st2.user_id,
+            ctx.repo_id.as_deref(),
+            &ctx.query,
+            &hit_ids,
+            res.tokens_used,
+            res.latency_ms,
+            "retrieve",
+        );
+        Ok::<_, memoria_retrieval::CorpusError>(res)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(result))
+}
+
+async fn explain_search(
+    State(st): State<Arc<AppState>>,
+    Json(mut ctx): Json<RetrievalContext>,
+) -> Result<impl IntoResponse, ApiError> {
+    enrich_context(&mut ctx);
+    let st2 = st.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let engine = RetrievalEngine::new(&st2.store, Some(st2.embedder.as_ref()));
+        engine.retrieve(&st2.user_id, &ctx)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(result))
+}
+
+fn enrich_context(ctx: &mut RetrievalContext) {
+    if ctx.error_codes.is_empty() {
+        let mut combined = ctx.query.clone();
+        if let Some(e) = &ctx.error_message {
+            combined.push('\n');
+            combined.push_str(e);
+        }
+        ctx.error_codes = extract_error_codes(&combined);
+    }
+}
+
+async fn ingest_event(
+    State(st): State<Arc<AppState>>,
+    Json(mut ev): Json<AgentEvent>,
+) -> Result<impl IntoResponse, ApiError> {
+    if ev.user_id.trim().is_empty() {
+        ev.user_id = st.user_id.clone();
+    }
+    let trigger_distill = matches!(ev.event_type, EventType::SessionEnded | EventType::DTSResolved)
+        || (ev.event_type == EventType::TestCompleted && ev.outcome_passed() == Some(true));
+    let session_id = ev.session_id.clone();
+
+    let st2 = st.clone();
+    let distilled_ids = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
+        st2.store.insert_event(&ev)?;
+        let mut created = Vec::new();
+        if trigger_distill {
+            let events = st2.store.list_session_events(&session_id)?;
+            let existing = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
+            let proposals = st2.extractor.extract(&events, &existing);
+            for p in proposals {
+                if p.operation == DistillOp::Add {
+                    if let Ok(unit) = p.draft.into_unit(&st2.user_id) {
+                        if st2.store.find_by_content_hash(&st2.user_id, &unit.content_hash)?.is_none() {
+                            st2.store.upsert_memory(&unit)?;
+                            let c_hash = contributor_hash(&st2.user_id, "local");
+                            let ev_rec = EvidenceRecord {
+                                id: new_id(),
+                                memory_id: unit.id.clone(),
+                                organization_id: None,
+                                team_id: None,
+                                repo_id: unit.scope.repo_id.clone(),
+                                contributor_hash: c_hash.clone(),
+                                task_id: session_id.clone(),
+                                source_type: EvidenceSource::Trace,
+                                source_id: session_id.clone(),
+                                source_version: None,
+                                independence_key: independence_key(
+                                    &c_hash,
+                                    &session_id,
+                                    EvidenceSource::Trace,
+                                    &session_id,
+                                ),
+                                verification_status: VerificationStatus::Pass,
+                                summary: Some(p.reason),
+                                verified_at: Some(Utc::now()),
+                                created_at: Utc::now(),
+                            };
+                            let _ = st2.store.add_evidence(&ev_rec);
+                            maybe_index_vector(&st2, &unit);
+                            created.push(unit.id);
+                        }
+                    }
+                }
+            }
+            if ev.event_type == EventType::SessionEnded {
+                let _ = st2.store.mark_session_distilled(&session_id);
+            }
+        }
+        Ok(created)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "distilledMemories": distilled_ids })),
+    ))
+}
+
+async fn embedding_status(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let ns = st.embedder.info().namespace();
+    let vecs = tokio::task::spawn_blocking(move || st2.store.vector_count(&st2.user_id, Some(&ns)))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "worker": st.embedder.status(),
+        "indexedVectors": vecs,
+    })))
+}
+
+#[derive(Deserialize)]
+struct EmbeddingConfigPatch {
+    enabled: bool,
+}
+
+async fn update_embedding_config(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<EmbeddingConfigPatch>,
+) -> impl IntoResponse {
+    st.embedder.set_enabled(req.enabled);
+    Json(st.embedder.status())
+}
+
+async fn rebuild_index(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let rebuilt = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+        let all = st2.store.export_all(&st2.user_id)?;
+        let ns = st2.embedder.info().namespace();
+        let mut n = 0;
+        for m in all {
+            if let Ok(v) = st2.embedder.embed_one(&m.canonical_text()) {
+                st2.store
+                    .upsert_vector(&st2.user_id, &m.id, &ns, &m.content_hash, &v)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "rebuilt": rebuilt })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromotionReq {
+    memory_id: String,
+    target_pool: Pool,
+    organization_id: Option<String>,
+    team_id: Option<String>,
+}
+
+fn build_promotion(
+    st: &AppState,
+    req: &PromotionReq,
+) -> Result<(memoria_governance::PromotionReport, serde_json::Value, memoria_security::DlpReport), ApiError> {
+    let Some(m) = st
+        .store
+        .get_memory(&st.user_id, &req.memory_id)
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::not_found("memory not found"));
+    };
+    if m.memory_type == MemoryType::Preference {
+        return Err(ApiError::bad("个人偏好（PREFERENCE）永不晋升"));
+    }
+    let evidences = st.store.list_evidence(&m.id).map_err(ApiError::internal)?;
+    let has_conflict = st
+        .store
+        .has_unresolved_conflict(&m.id)
+        .map_err(ApiError::internal)?;
+    let (san_title, mut dlp) = sanitize(&m.title);
+    let (san_problem, r2) = sanitize(&m.problem);
+    let (san_solution, r3) = sanitize(&m.solution);
+    let san_rc = m.root_cause.as_deref().map(|s| sanitize(s).0);
+    let san_ap = m.anti_pattern.as_deref().map(|s| sanitize(s).0);
+    dlp.findings.extend(r2.findings);
+    dlp.findings.extend(r3.findings);
+
+    let report = evaluate_promotion(
+        &m,
+        &evidences,
+        req.target_pool,
+        &dlp,
+        has_conflict,
+        PromotionStage::LocalSubmission,
+        &PromotionPolicy::default(),
+    );
+
+    let pkg = json!({
+        "sourceMemoryId": m.id,
+        "sourcePool": m.pool,
+        "targetPool": req.target_pool,
+        "organizationId": req.organization_id,
+        "teamId": req.team_id,
+        "repoId": m.scope.repo_id,
+        "memoryType": m.memory_type,
+        "title": san_title,
+        "problem": san_problem,
+        "rootCause": san_rc,
+        "solution": san_solution,
+        "antiPattern": san_ap,
+        "applicability": m.applicability,
+        "limitations": m.limitations,
+        "techStack": m.scope.tech_stack,
+        "contentHash": m.content_hash,
+        "version": m.version,
+        "evidenceCount": evidences.len(),
+        "contributorHash": contributor_hash(&st.user_id, "shared"),
+    });
+    Ok((report, pkg, dlp))
+}
+
+async fn preview_promotion(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<PromotionReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let (report, pkg, dlp) = tokio::task::spawn_blocking(move || build_promotion(&st2, &req))
+        .await
+        .map_err(ApiError::internal)??;
+    Ok(Json(json!({
+        "report": report,
+        "dlp": dlp,
+        "sanitizedPackage": pkg,
+    })))
+}
+
+async fn create_promotion(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<PromotionReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let rec = tokio::task::spawn_blocking(move || -> Result<PromotionRecord, ApiError> {
+        let (report, pkg, _dlp) = build_promotion(&st2, &req)?;
+        if !report.eligible {
+            return Err(ApiError::bad("晋升门禁未通过，请先在预览中查看失败项"));
+        }
+        let now = Utc::now();
+        let rec = PromotionRecord {
+            id: new_id(),
+            memory_id: req.memory_id,
+            user_id: st2.user_id.clone(),
+            target_pool: req.target_pool,
+            status: "QUEUED".into(),
+            report: serde_json::to_value(&report).map_err(ApiError::internal)?,
+            package: pkg,
+            created_at: now,
+            updated_at: now,
+        };
+        st2.store.save_promotion(&rec).map_err(ApiError::internal)?;
+        Ok(rec)
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    Ok((StatusCode::CREATED, Json(rec)))
+}
+
+async fn list_promotions(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let list = tokio::task::spawn_blocking(move || st2.store.list_promotions(&st2.user_id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(list))
+}
+
+async fn sync_status(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let outbox = tokio::task::spawn_blocking(move || st2.store.pending_outbox())
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "serverConfigured": false,
+        "pendingOutbox": outbox.len(),
+        "items": outbox,
+    })))
+}
+
+async fn export_privacy(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let list = tokio::task::spawn_blocking(move || st2.store.export_all(&st2.user_id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "exportedAt": Utc::now(),
+        "count": list.len(),
+        "memories": list,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PurgeReq {
+    older_than_days: Option<i64>,
+}
+
+async fn purge_events(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<PurgeReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let days = req.older_than_days.unwrap_or(30);
+    let st2 = st.clone();
+    let deleted = tokio::task::spawn_blocking(move || st2.store.purge_old_events(days))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+fn maybe_index_vector(st: &AppState, m: &MemoryUnit) {
+    if !st.embedder.is_enabled() {
+        return;
+    }
+    if let Ok(v) = st.embedder.embed_one(&m.canonical_text()) {
+        let ns = st.embedder.info().namespace();
+        let _ = st
+            .store
+            .upsert_vector(&st.user_id, &m.id, &ns, &m.content_hash, &v);
+    }
+}

@@ -1,0 +1,347 @@
+//! # memoria-embedding
+//!
+//! - [`EmbeddingProvider`]：可插拔向量模型抽象（本地 / 服务端）；
+//! - [`HashingEmbedder`]：零依赖的 Feature-Hashing 轻量向量，保证无模型时 Dense 通道可用；
+//! - [`EmbeddingWorker`]：懒加载、单并发、空闲卸载、调用统计（个人电脑资源控制）。
+//!
+//! FastEmbed-rs / ONNX Runtime（BGE-small-zh 等）作为后续 Provider 接入，
+//! 不同 `model_id` 的向量处于独立命名空间，禁止混合排序。
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use memoria_core::text::tokenize_for_index;
+use serde::Serialize;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum EmbeddingError {
+    #[error("embedding provider unavailable: {0}")]
+    Unavailable(String),
+    #[error("embedding failed: {0}")]
+    Failed(String),
+}
+
+/// 模型版本元数据（设计文档 9.4）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub model_id: String,
+    pub model_version: String,
+    pub model_artifact_hash: String,
+    pub dimension: usize,
+    pub tokenizer_version: String,
+    pub normalization: String,
+    pub distance_metric: String,
+    pub preprocessing_version: String,
+}
+
+impl ModelInfo {
+    /// 向量索引命名空间：不同模型版本必须隔离。
+    pub fn namespace(&self) -> String {
+        format!("{}@{}#{}", self.model_id, self.model_version, self.preprocessing_version)
+    }
+}
+
+pub trait EmbeddingProvider: Send + Sync {
+    fn info(&self) -> &ModelInfo;
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError>;
+}
+
+/// Feature-Hashing 向量：对分词结果做带符号哈希投影并 L2 归一化。
+pub struct HashingEmbedder {
+    info: ModelInfo,
+}
+
+impl HashingEmbedder {
+    pub fn new(dimension: usize) -> Self {
+        Self {
+            info: ModelInfo {
+                model_id: format!("memoria-hash-{dimension}"),
+                model_version: "1".into(),
+                model_artifact_hash: "builtin".into(),
+                dimension,
+                tokenizer_version: "memoria-text-v1".into(),
+                normalization: "l2".into(),
+                distance_metric: "cosine".into(),
+                preprocessing_version: "1".into(),
+            },
+        }
+    }
+
+    fn embed_one(&self, text: &str) -> Vec<f32> {
+        let dim = self.info.dimension;
+        let mut v = vec![0f32; dim];
+        for tok in tokenize_for_index(text) {
+            let h = fnv1a(tok.as_bytes());
+            let idx = (h % dim as u64) as usize;
+            let sign = if (h >> 63) & 1 == 0 { 1.0 } else { -1.0 };
+            // 多字符 token 携带更多语义
+            let w = if tok.chars().count() >= 2 { 1.0 } else { 0.5 };
+            v[idx] += sign * w;
+        }
+        l2_normalize(&mut v);
+        v
+    }
+}
+
+impl EmbeddingProvider for HashingEmbedder {
+    fn info(&self) -> &ModelInfo {
+        &self.info
+    }
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        Ok(texts.iter().map(|t| self.embed_one(t)).collect())
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn l2_normalize(v: &mut [f32]) {
+    let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 0.0 {
+        for x in v.iter_mut() {
+            *x /= n;
+        }
+    }
+}
+
+pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0f32;
+    let mut na = 0f32;
+    let mut nb = 0f32;
+    for i in 0..a.len() {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+pub fn vec_to_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+pub fn bytes_to_vec(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// 运行模式（设计文档 9.3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RunMode {
+    /// FTS5 + BM25 + Exact，无向量
+    Lite,
+    /// BM25 + 本地轻量 Embedding（默认）
+    Standard,
+    /// Embedding + Reranker
+    Enhanced,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerStatus {
+    pub mode: RunMode,
+    pub enabled: bool,
+    pub loaded: bool,
+    pub model: Option<ModelInfo>,
+    pub namespace: Option<String>,
+    pub total_calls: u64,
+    pub total_texts: u64,
+    pub last_latency_ms: Option<f64>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub idle_unload_secs: u64,
+    pub max_threads: usize,
+    pub max_concurrency: usize,
+    pub last_error: Option<String>,
+}
+
+type Factory = Box<dyn Fn() -> Result<Arc<dyn EmbeddingProvider>, EmbeddingError> + Send + Sync>;
+
+struct WorkerState {
+    provider: Option<Arc<dyn EmbeddingProvider>>,
+    last_used: Option<Instant>,
+    last_used_at: Option<DateTime<Utc>>,
+    total_calls: u64,
+    total_texts: u64,
+    last_latency_ms: Option<f64>,
+    last_error: Option<String>,
+    enabled: bool,
+}
+
+/// 懒加载、单并发的 Embedding Worker。调用方应在阻塞线程池中使用。
+pub struct EmbeddingWorker {
+    factory: Factory,
+    info: ModelInfo,
+    state: Mutex<WorkerState>,
+    idle_unload: Duration,
+}
+
+impl EmbeddingWorker {
+    pub fn new(info: ModelInfo, factory: Factory, enabled: bool, idle_unload: Duration) -> Self {
+        Self {
+            factory,
+            info,
+            idle_unload,
+            state: Mutex::new(WorkerState {
+                provider: None,
+                last_used: None,
+                last_used_at: None,
+                total_calls: 0,
+                total_texts: 0,
+                last_latency_ms: None,
+                last_error: None,
+                enabled,
+            }),
+        }
+    }
+
+    /// 默认：内置 Hashing Embedder（256 维）。
+    pub fn builtin(enabled: bool) -> Self {
+        let info = HashingEmbedder::new(256).info().clone();
+        Self::new(
+            info,
+            Box::new(|| Ok(Arc::new(HashingEmbedder::new(256)) as Arc<dyn EmbeddingProvider>)),
+            enabled,
+            Duration::from_secs(600),
+        )
+    }
+
+    pub fn info(&self) -> &ModelInfo {
+        &self.info
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.state.lock().map(|s| s.enabled).unwrap_or(false)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.enabled = enabled;
+            if !enabled {
+                s.provider = None;
+            }
+        }
+    }
+
+    /// 生成向量；禁用或失败时返回错误，调用方回退 BM25。
+    pub fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        // 持锁执行：默认并发推理任务为 1
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| EmbeddingError::Unavailable("worker poisoned".into()))?;
+        if !s.enabled {
+            return Err(EmbeddingError::Unavailable("embedding disabled (lite mode)".into()));
+        }
+        if s.provider.is_none() {
+            match (self.factory)() {
+                Ok(p) => s.provider = Some(p),
+                Err(e) => {
+                    s.last_error = Some(e.to_string());
+                    return Err(e);
+                }
+            }
+        }
+        let provider = s.provider.clone().expect("provider loaded");
+        let start = Instant::now();
+        let out = provider.embed(texts);
+        s.last_latency_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+        s.last_used = Some(Instant::now());
+        s.last_used_at = Some(Utc::now());
+        s.total_calls += 1;
+        s.total_texts += texts.len() as u64;
+        if let Err(e) = &out {
+            s.last_error = Some(e.to_string());
+        }
+        out
+    }
+
+    pub fn embed_one(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        self.embed(&[text.to_string()])?
+            .pop()
+            .ok_or_else(|| EmbeddingError::Failed("empty result".into()))
+    }
+
+    /// 空闲卸载模型，由 Daemon 定时调用。
+    pub fn maybe_unload(&self) -> bool {
+        if let Ok(mut s) = self.state.lock() {
+            if let (Some(_), Some(last)) = (&s.provider, s.last_used) {
+                if last.elapsed() >= self.idle_unload {
+                    s.provider = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn status(&self) -> WorkerStatus {
+        let s = self.state.lock().expect("worker state");
+        WorkerStatus {
+            mode: if s.enabled { RunMode::Standard } else { RunMode::Lite },
+            enabled: s.enabled,
+            loaded: s.provider.is_some(),
+            model: Some(self.info.clone()),
+            namespace: Some(self.info.namespace()),
+            total_calls: s.total_calls,
+            total_texts: s.total_texts,
+            last_latency_ms: s.last_latency_ms,
+            last_used_at: s.last_used_at,
+            idle_unload_secs: self.idle_unload.as_secs(),
+            max_threads: 1,
+            max_concurrency: 1,
+            last_error: s.last_error.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn similar_texts_closer() {
+        let e = HashingEmbedder::new(256);
+        let v = e
+            .embed(&[
+                "数据库连接池耗尽 HikariPool timeout".into(),
+                "HikariPool 连接池 获取连接超时".into(),
+                "React 组件渲染性能优化 useMemo".into(),
+            ])
+            .unwrap();
+        assert!(cosine(&v[0], &v[1]) > cosine(&v[0], &v[2]));
+    }
+
+    #[test]
+    fn worker_lazy_and_disable() {
+        let w = EmbeddingWorker::builtin(true);
+        assert!(!w.status().loaded);
+        w.embed_one("hello world").unwrap();
+        assert!(w.status().loaded);
+        w.set_enabled(false);
+        assert!(w.embed_one("x").is_err());
+    }
+
+    #[test]
+    fn bytes_roundtrip() {
+        let v = vec![0.5f32, -1.25, 3.0];
+        assert_eq!(bytes_to_vec(&vec_to_bytes(&v)), v);
+    }
+}

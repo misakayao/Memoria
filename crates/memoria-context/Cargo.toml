@@ -1,0 +1,12 @@
+[package]
+name = "memoria-context"
+description = "知微 Memoria Coding 上下文感知：错误码、符号、技术栈、Git 仓库识别"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memoria-core.workspace = true
+serde.workspace = true
+regex.workspace = true
+once_cell.workspace = true

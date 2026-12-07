@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>知微 · Memoria 个人记忆中心</title>
+  <style>
+    :root {
+      --bg: #0f1117; --panel: #171a23; --border: #262b38; --text: #e6e9f2; --muted: #8b93a7;
+      --purple: #7c5cff; --blue: #2d9cdb; --green: #27ae60; --orange: #f2994a; --red: #eb5757;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    .app { display: grid; grid-template-columns: 240px 1fr; min-height: 100vh; }
+    aside { background: #12151d; border-right: 1px solid var(--border); padding: 20px 14px; display: flex; flex-direction: column; gap: 6px; }
+    .brand { padding: 8px 10px 16px; border-bottom: 1px solid var(--border); margin-bottom: 10px; }
+    .brand h1 { margin: 0; font-size: 18px; letter-spacing: .5px; }
+    .brand p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+    nav button { width: 100%; text-align: left; background: transparent; border: 1px solid transparent; color: var(--text);
+      padding: 10px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; }
+    nav button:hover { background: #1c202d; }
+    nav button.active { background: #22273a; border-color: var(--purple); color: #fff; }
+    .slogan { margin-top: auto; padding: 12px 10px 4px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); }
+    main { padding: 26px 32px; max-width: 1180px; width: 100%; }
+    h2 { margin: 0 0 16px; font-size: 20px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 22px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 26px; font-weight: 700; margin-top: 6px; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; margin-right: 6px; }
+    .p-personal { background: rgba(124,92,255,.18); color: #b8a7ff; }
+    .p-repo { background: rgba(45,156,219,.18); color: #7cc9f5; }
+    .p-team { background: rgba(39,174,96,.18); color: #7ee2a8; }
+    .p-org { background: rgba(242,153,74,.18); color: #f8c48d; }
+    .p-warn { background: rgba(235,87,87,.18); color: #f59b9b; }
+    input, textarea, select { width: 100%; background: #0f1219; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 11px; font: inherit; font-size: 13px; }
+    textarea { min-height: 70px; resize: vertical; }
+    button.primary { background: var(--purple); color: #fff; border: 0; padding: 9px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; }
+    button.secondary { background: #232838; color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; cursor: pointer; }
+    button.danger { background: rgba(235,87,87,.15); color: #f59b9b; border: 1px solid rgba(235,87,87,.35); padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+    .mem-item { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 10px; }
+    .mem-title { font-weight: 600; font-size: 15px; margin-bottom: 6px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    pre { background: #0b0d12; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; }
+    .spectrum { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 20px; }
+    .spectrum .card { border-top: 3px solid var(--purple); }
+    .spectrum .card.s2 { border-top-color: var(--blue); }
+    .spectrum .card.s3 { border-top-color: var(--green); }
+    .spectrum .card.s4 { border-top-color: var(--orange); }
+    .hidden { display: none; }
+    #auth-banner { background: #2a1d1d; border: 1px solid var(--red); padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand">
+      <h1>知微 · Memoria</h1>
+      <p>AI Engineering Memory System</p>
+    </div>
+    <nav id="nav">
+      <button data-tab="dashboard" class="active">Dashboard 总览</button>
+      <button data-tab="memories">我的记忆 (L1)</button>
+      <button data-tab="lab">检索实验室</button>
+      <button data-tab="promote">知识晋升</button>
+      <button data-tab="embedding">Embedding 与索引</button>
+      <button data-tab="privacy">数据与隐私</button>
+    </nav>
+    <div class="slogan">
+      让经验沉淀，让知识流动，让智能进化。<br/>
+      <span style="opacity:.75">一人踩坑，多人免疫</span>
+    </div>
+  </aside>
+  <main>
+    <div id="auth-banner" class="hidden">
+      未检测到访问令牌。请通过 <code>memoria console</code> 打开，或在下方粘贴 <code>daemon.json</code> 中的 Token：
+      <div class="row" style="margin-top:8px">
+        <input id="token-input" placeholder="粘贴 Bearer Token" style="max-width:380px" />
+        <button class="primary" onclick="saveToken()">连接</button>
+      </div>
+    </div>
+
+    <section id="tab-dashboard">
+      <h2>个人记忆中心 · Dashboard</h2>
+      <div class="spectrum">
+        <div class="card"><div class="pill p-personal">Personal Memory</div><div class="muted">L1-Personal · 本地</div><div class="kpi-val" id="d-personal">-</div></div>
+        <div class="card s2"><div class="pill p-repo">Repository Memory</div><div class="muted">L1-Repo · 本地</div><div class="kpi-val" id="d-repo">-</div></div>
+        <div class="card s3"><div class="pill p-team">Team Knowledge</div><div class="muted">L2-Team · 服务端</div><div class="kpi-val" style="font-size:15px;color:var(--muted)">Phase 2</div></div>
+        <div class="card s4"><div class="pill p-org">Organization Wisdom</div><div class="muted">L3-Org · 服务端</div><div class="kpi-val" style="font-size:15px;color:var(--muted)">Phase 3</div></div>
+      </div>
+      <div class="grid">
+        <div class="card"><div class="kpi-label">本周新增记忆</div><div class="kpi-val" id="d-new">-</div></div>
+        <div class="card"><div class="kpi-label">本周检索命中</div><div class="kpi-val" id="d-hits">-</div></div>
+        <div class="card"><div class="kpi-label">待晋升知识</div><div class="kpi-val" id="d-prom">-</div></div>
+        <div class="card"><div class="kpi-label">本地 L0 事件</div><div class="kpi-val" id="d-l0">-</div></div>
+        <div class="card"><div class="kpi-label">向量索引数</div><div class="kpi-val" id="d-vec">-</div></div>
+        <div class="card"><div class="kpi-label">数据库占用</div><div class="kpi-val" id="d-db">-</div></div>
+      </div>
+    </section>
+
+    <section id="tab-memories" class="hidden">
+      <h2>我的记忆（L1-Personal / L1-Repo）</h2>
+      <div class="card" style="margin-bottom:16px">
+        <div class="form-grid">
+          <select id="m-pool"><option value="L1-Personal">L1-Personal（个人记忆）</option><option value="L1-Repo">L1-Repo（仓库记忆）</option></select>
+          <select id="m-type"><option value="EXPERIENCE">EXPERIENCE</option><option value="TROUBLESHOOTING">TROUBLESHOOTING</option><option value="PREFERENCE">PREFERENCE（永不晋升）</option><option value="CONSTRAINT">CONSTRAINT</option><option value="CONVENTION">CONVENTION</option></select>
+          <input id="m-title" placeholder="标题（如：HikariPool 连接池耗尽）" />
+          <input id="m-repo" placeholder="仓库标识（L1-Repo 必填，如 github.com/org/repo）" />
+          <input id="m-codes" placeholder="错误码（逗号分隔，如 E0382, ORA-01017）" />
+          <input id="m-tech" placeholder="技术栈（逗号分隔，如 rust, spring-boot@3）" />
+        </div>
+        <textarea id="m-problem" placeholder="问题描述"></textarea>
+        <div style="height:8px"></div>
+        <textarea id="m-solution" placeholder="解决方案"></textarea>
+        <div style="height:10px"></div>
+        <button class="primary" onclick="createMemory()">保存记忆</button>
+      </div>
+      <div class="row" style="margin-bottom:12px">
+        <input id="m-filter" placeholder="搜索标题或内容..." style="max-width:300px" oninput="loadMemories()" />
+        <select id="m-filter-pool" style="max-width:180px" onchange="loadMemories()">
+          <option value="">全部池</option><option value="L1-Personal">L1-Personal</option><option value="L1-Repo">L1-Repo</option>
+        </select>
+        <button class="secondary" onclick="loadMemories()">刷新</button>
+      </div>
+      <div id="m-list"></div>
+    </section>
+
+    <section id="tab-lab" class="hidden">
+      <h2>检索实验室（Explain）</h2>
+      <div class="card" style="margin-bottom:14px">
+        <div class="form-grid">
+          <input id="q-query" placeholder="Query / 意图（如：数据库连接池超时）" />
+          <input id="q-repo" placeholder="Repo（可选）" />
+          <input id="q-file" placeholder="File Path（可选，如 src/db/pool.rs）" />
+          <input id="q-sym" placeholder="Symbols（逗号分隔，可选）" />
+          <input id="q-err" placeholder="Error Message / Code（可选）" />
+          <input id="q-tech" placeholder="Tech Stack（逗号分隔，如 spring-boot@3）" />
+        </div>
+        <button class="primary" onclick="runExplain()">执行多路检索分析</button>
+      </div>
+      <div id="lab-out"></div>
+    </section>
+
+    <section id="tab-promote" class="hidden">
+      <h2>知识晋升（L1 → L2）</h2>
+      <p class="muted">个人偏好（PREFERENCE）永不晋升。晋升前执行 DLP 敏感信息检测与脱敏预览。</p>
+      <div class="card" style="margin-bottom:14px">
+        <div class="row">
+          <input id="p-mem-id" placeholder="输入记忆 ID" style="max-width:340px" />
+          <select id="p-target" style="max-width:180px"><option value="L2-Repo">L2-Repo</option><option value="L2-Team">L2-Team</option></select>
+          <button class="secondary" onclick="previewPromotion()">脱敏与门禁检查</button>
+          <button class="primary" onclick="submitPromotion()">授权提交晋升包</button>
+        </div>
+        <div id="p-preview" style="margin-top:12px"></div>
+      </div>
+      <h3>晋升记录</h3>
+      <div id="p-list"></div>
+    </section>
+
+    <section id="tab-embedding" class="hidden">
+      <h2>Embedding 与索引管理</h2>
+      <div class="card" style="margin-bottom:14px">
+        <div id="emb-status"></div>
+        <div class="row" style="margin-top:12px">
+          <button class="secondary" onclick="toggleEmbedding(true)">启用标准模式 (BM25+Dense)</button>
+          <button class="secondary" onclick="toggleEmbedding(false)">切换轻量模式 (仅 BM25)</button>
+          <button class="primary" onclick="rebuildIndex()">重建向量索引</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-privacy" class="hidden">
+      <h2>数据与隐私</h2>
+      <div class="card">
+        <p class="muted">L0 原始工程轨迹与 L1 个人记忆默认只存储在您的本机 SQLite 中，不默认上传服务端。</p>
+        <div class="row">
+          <button class="primary" onclick="exportData()">导出全部个人记忆 (JSON)</button>
+          <button class="danger" onclick="purgeEvents()">清理 30 天前 L0 事件</button>
+        </div>
+        <pre id="privacy-out" class="hidden" style="margin-top:12px"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+<script>
+let TOKEN = '';
+(function initToken() {
+  const m = location.hash.match(/token=([^&]+)/);
+  if (m) {
+    TOKEN = decodeURIComponent(m[1]);
+    sessionStorage.setItem('memoria_token', TOKEN);
+    history.replaceState(null, '', location.pathname);
+  } else {
+    TOKEN = sessionStorage.getItem('memoria_token') || '';
+  }
+  if (!TOKEN) document.getElementById('auth-banner').classList.remove('hidden');
+})();
+function saveToken() {
+  TOKEN = document.getElementById('token-input').value.trim();
+  sessionStorage.setItem('memoria_token', TOKEN);
+  document.getElementById('auth-banner').classList.add('hidden');
+  loadDashboard();
+}
+async function api(path, opts = {}) {
+  const res = await fetch('/local/v1' + path, {
+    ...opts,
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN, ...(opts.headers || {}) }
+  });
+  if (res.status === 401) { document.getElementById('auth-banner').classList.remove('hidden'); throw new Error('未授权'); }
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+document.querySelectorAll('#nav button').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('#nav button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
+    const tab = btn.dataset.tab;
+    document.getElementById('tab-' + tab).classList.remove('hidden');
+    if (tab === 'dashboard') loadDashboard();
+    if (tab === 'memories') loadMemories();
+    if (tab === 'promote') loadPromotions();
+    if (tab === 'embedding') loadEmbedding();
+  };
+});
+const splitCsv = v => v.split(',').map(s => s.trim()).filter(Boolean);
+async function loadDashboard() {
+  try {
+    const d = await api('/dashboard');
+    document.getElementById('d-personal').textContent = d.stats.l1PersonalCount;
+    document.getElementById('d-repo').textContent = d.stats.l1RepoCount;
+    document.getElementById('d-new').textContent = d.stats.newThisWeek;
+    document.getElementById('d-hits').textContent = d.stats.hitsThisWeek;
+    document.getElementById('d-prom').textContent = d.stats.pendingPromotions;
+    document.getElementById('d-l0').textContent = d.stats.l0EventsCount;
+    document.getElementById('d-vec').textContent = d.stats.vectorCount;
+    document.getElementById('d-db').textContent = (d.stats.dbSizeBytes / 1024).toFixed(1) + ' KB';
+  } catch (e) {}
+}
+async function loadMemories() {
+  const q = encodeURIComponent(document.getElementById('m-filter').value);
+  const pool = encodeURIComponent(document.getElementById('m-filter-pool').value);
+  const list = await api(`/memories?q=${q}&pool=${pool}`);
+  document.getElementById('m-list').innerHTML = list.map(m => `
+    <div class="mem-item">
+      <div class="row" style="justify-content:space-between">
+        <div class="mem-title">
+          <span class="pill ${m.pool==='L1-Personal'?'p-personal':'p-repo'}">${m.pool}</span>
+          <span class="pill p-team">${m.priority} · ${m.trust}</span>
+          ${esc(m.title)}
+        </div>
+        <div class="row">
+          <button class="secondary" onclick="fillPromote('${m.id}','${m.pool}')">晋升</button>
+          <button class="danger" onclick="delMemory('${m.id}')">删除</button>
+        </div>
+      </div>
+      <div class="muted">ID: ${m.id} · v${m.version} · 命中 ${m.hitCount} · ${m.scope.repoId || '跨仓'}</div>
+      ${m.problem ? `<div style="margin-top:6px"><b>问题：</b>${esc(m.problem)}</div>` : ''}
+      ${m.solution ? `<div style="margin-top:4px"><b>解法：</b>${esc(m.solution)}</div>` : ''}
+    </div>
+  `).join('') || '<p class="muted">暂无记忆</p>';
+}
+async function createMemory() {
+  const body = {
+    pool: document.getElementById('m-pool').value,
+    memoryType: document.getElementById('m-type').value,
+    title: document.getElementById('m-title').value,
+    repoId: document.getElementById('m-repo').value || null,
+    problem: document.getElementById('m-problem').value,
+    solution: document.getElementById('m-solution').value,
+    errorCodes: splitCsv(document.getElementById('m-codes').value),
+    techStack: splitCsv(document.getElementById('m-tech').value),
+  };
+  try {
+    await api('/memories', { method: 'POST', body: JSON.stringify(body) });
+    document.getElementById('m-title').value = '';
+    document.getElementById('m-problem').value = '';
+    document.getElementById('m-solution').value = '';
+    loadMemories();
+  } catch (e) { alert(e.message); }
+}
+async function delMemory(id) {
+  if (!confirm('确认删除这条记忆？')) return;
+  await api('/memories/' + id, { method: 'DELETE' });
+  loadMemories();
+}
+function fillPromote(id, pool) {
+  document.getElementById('p-mem-id').value = id;
+  document.getElementById('p-target').value = pool === 'L1-Personal' ? 'L2-Team' : 'L2-Repo';
+  document.querySelector('#nav button[data-tab="promote"]').click();
+  previewPromotion();
+}
+async function runExplain() {
+  const body = {
+    query: document.getElementById('q-query').value,
+    repoId: document.getElementById('q-repo').value || null,
+    filePath: document.getElementById('q-file').value || null,
+    symbols: splitCsv(document.getElementById('q-sym').value),
+    errorMessage: document.getElementById('q-err').value || null,
+    techStack: splitCsv(document.getElementById('q-tech').value),
+  };
+  const r = await api('/search/explain', { method: 'POST', body: JSON.stringify(body) });
+  document.getElementById('lab-out').innerHTML = `
+    <div class="card" style="margin-bottom:12px">
+      <div><b>Trace:</b> ${r.traceId} · <b>耗时:</b> ${r.latencyMs.toFixed(2)} ms · <b>Tokens:</b> ${r.tokensUsed}/${r.tokenBudget} · <b>命中:</b> ${r.items.length}</div>
+      <div class="muted" style="margin-top:4px">分词: ${r.queryTokens.join(', ') || '-'}</div>
+      ${r.degraded.length ? `<div class="pill p-warn" style="margin-top:6px">${esc(r.degraded.join('；'))}</div>` : ''}
+    </div>
+    <div class="card" style="margin-bottom:12px"><h3>最终注入内容</h3><pre>${esc(r.injection || '（无召回结果 / 负样本拒答）')}</pre></div>
+    <div class="card" style="margin-bottom:12px"><h3>过滤与冲突裁决 (${r.filtered.length})</h3>
+      ${r.filtered.map(f => `<div class="muted">[${f.stage}] ${esc(f.title)}: ${esc(f.reason)}</div>`).join('') || '<div class="muted">无过滤项</div>'}
+    </div>
+    <div class="card"><h3>RRF 融合明细 (${r.fused.length})</h3><pre>${esc(JSON.stringify(r.fused, null, 2))}</pre></div>
+  `;
+}
+async function previewPromotion() {
+  const id = document.getElementById('p-mem-id').value.trim();
+  const targetPool = document.getElementById('p-target').value;
+  if (!id) return;
+  try {
+    const r = await api('/promotions/preview', { method: 'POST', body: JSON.stringify({ memoryId: id, targetPool }) });
+    document.getElementById('p-preview').innerHTML = `
+      <div><b>门禁结论：</b>${r.report.eligible ? '<span class="pill p-team">允许提交</span>' : '<span class="pill p-warn">未通过</span>'}</div>
+      <ul>${r.report.checks.map(c => `<li>[${c.status}] ${esc(c.title)}: ${esc(c.detail)}</li>`).join('')}</ul>
+      <h4>脱敏后晋升包预览</h4><pre>${esc(JSON.stringify(r.sanitizedPackage, null, 2))}</pre>
+    `;
+  } catch (e) { alert(e.message); }
+}
+async function submitPromotion() {
+  const id = document.getElementById('p-mem-id').value.trim();
+  const targetPool = document.getElementById('p-target').value;
+  try {
+    await api('/promotions', { method: 'POST', body: JSON.stringify({ memoryId: id, targetPool }) });
+    alert('已写入本地 Outbox，待服务端同步');
+    loadPromotions();
+  } catch (e) { alert(e.message); }
+}
+async function loadPromotions() {
+  const list = await api('/promotions');
+  document.getElementById('p-list').innerHTML = list.map(p => `
+    <div class="mem-item"><b>${p.memoryId}</b> → <span class="pill p-team">${p.targetPool}</span> · 状态：${p.status} · ${p.createdAt}</div>
+  `).join('') || '<p class="muted">暂无晋升记录</p>';
+}
+async function loadEmbedding() {
+  const s = await api('/embedding/status');
+  document.getElementById('emb-status').innerHTML = `<pre>${esc(JSON.stringify(s, null, 2))}</pre>`;
+}
+async function toggleEmbedding(enabled) {
+  await api('/embedding/config', { method: 'PATCH', body: JSON.stringify({ enabled }) });
+  loadEmbedding();
+}
+async function rebuildIndex() {
+  const r = await api('/index/rebuild', { method: 'POST' });
+  alert('索引重建完成：已处理 ' + r.rebuilt + ' 条记忆');
+  loadEmbedding();
+}
+async function exportData() {
+  const d = await api('/privacy/export');
+  const el = document.getElementById('privacy-out');
+  el.classList.remove('hidden');
+  el.textContent = JSON.stringify(d, null, 2);
+}
+async function purgeEvents() {
+  const r = await api('/privacy/purge-events', { method: 'POST', body: JSON.stringify({ olderThanDays: 30 }) });
+  alert('已清理 ' + r.deleted + ' 条 L0 事件');
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+if (TOKEN) loadDashboard();
+</script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+[package]
+name = "memoria-security"
+description = "知微 Memoria 安全：DLP 敏感信息检测与脱敏"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+regex.workspace = true
+once_cell.workspace = true

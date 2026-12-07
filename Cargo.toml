@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/memoria-core",
+    "crates/memoria-security",
+    "crates/memoria-context",
+    "crates/memoria-embedding",
+    "crates/memoria-retrieval",
+    "crates/memoria-storage",
+    "crates/memoria-governance",
+    "crates/memoria-distill",
+    "apps/memoria-daemon",
+    "apps/memoria-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Memoria Team"]
+repository = "https://example.com/memoria"
+description = "知微 Memoria – AI Engineering Memory System"
+
+[workspace.dependencies]
+memoria-core = { path = "crates/memoria-core" }
+memoria-security = { path = "crates/memoria-security" }
+memoria-context = { path = "crates/memoria-context" }
+memoria-embedding = { path = "crates/memoria-embedding" }
+memoria-retrieval = { path = "crates/memoria-retrieval" }
+memoria-storage = { path = "crates/memoria-storage" }
+memoria-governance = { path = "crates/memoria-governance" }
+memoria-distill = { path = "crates/memoria-distill" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+once_cell = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["fs", "set-header"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+rand = "0.8"
+ureq = { version = "2", features = ["json"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

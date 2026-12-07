@@ -1,0 +1,13 @@
+[package]
+name = "memoria-distill"
+description = "知微 Memoria 自动记忆提取与蒸馏：Case/Trajectory/Experience、ADD/UPDATE/NOOP 去重"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memoria-core.workspace = true
+memoria-context.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

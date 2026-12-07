@@ -1,0 +1,12 @@
+[package]
+name = "memoria-embedding"
+description = "知微 Memoria Embedding：Provider 抽象、模型注册、受限 Worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memoria-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+chrono.workspace = true

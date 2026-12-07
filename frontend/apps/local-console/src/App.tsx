@@ -1,0 +1,382 @@
+import { useEffect, useState } from 'react';
+import { api, bootstrapToken, DashboardPayload, MemoryUnit, setStoredToken } from './api';
+
+type Tab = 'dashboard' | 'memories' | 'lab' | 'promote' | 'embedding' | 'privacy';
+
+const splitCsv = (v: string) => v.split(',').map((s) => s.trim()).filter(Boolean);
+
+export default function App() {
+  const [token, setToken] = useState<string>(() => bootstrapToken());
+  const [tokenInput, setTokenInput] = useState('');
+  const [tab, setTab] = useState<Tab>('dashboard');
+  const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
+  const [memories, setMemories] = useState<MemoryUnit[]>([]);
+  const [filterQ, setFilterQ] = useState('');
+  const [filterPool, setFilterPool] = useState('');
+  const [error, setError] = useState<string | null>(null);
+
+  // Create form
+  const [pool, setPool] = useState<'L1-Personal' | 'L1-Repo'>('L1-Personal');
+  const [memoryType, setMemoryType] = useState('EXPERIENCE');
+  const [title, setTitle] = useState('');
+  const [repoId, setRepoId] = useState('');
+  const [problem, setProblem] = useState('');
+  const [solution, setSolution] = useState('');
+  const [errorCodes, setErrorCodes] = useState('');
+  const [techStack, setTechStack] = useState('');
+
+  // Retrieval Lab
+  const [labQuery, setLabQuery] = useState('');
+  const [labRepo, setLabRepo] = useState('');
+  const [labFile, setLabFile] = useState('');
+  const [labTech, setLabTech] = useState('');
+  const [labResult, setLabResult] = useState<any>(null);
+
+  // Promote
+  const [promId, setPromId] = useState('');
+  const [promTarget, setPromTarget] = useState<'L2-Repo' | 'L2-Team'>('L2-Repo');
+  const [promPreview, setPromPreview] = useState<any>(null);
+  const [promotions, setPromotions] = useState<any[]>([]);
+
+  // Embedding
+  const [embStatus, setEmbStatus] = useState<any>(null);
+
+  const loadDashboard = async () => {
+    try {
+      setError(null);
+      setDashboard(await api<DashboardPayload>('/dashboard'));
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const loadMemories = async () => {
+    try {
+      setError(null);
+      const q = encodeURIComponent(filterQ);
+      const p = encodeURIComponent(filterPool);
+      setMemories(await api<MemoryUnit[]>(`/memories?q=${q}&pool=${p}`));
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const loadPromotions = async () => {
+    try {
+      setPromotions(await api<any[]>('/promotions'));
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const loadEmbedding = async () => {
+    try {
+      setEmbStatus(await api<any>('/embedding/status'));
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  useEffect(() => {
+    if (!token) return;
+    if (tab === 'dashboard') loadDashboard();
+    if (tab === 'memories') loadMemories();
+    if (tab === 'promote') loadPromotions();
+    if (tab === 'embedding') loadEmbedding();
+  }, [tab, token]);
+
+  const handleSaveToken = () => {
+    setStoredToken(tokenInput);
+    setToken(tokenInput.trim());
+  };
+
+  const handleCreate = async () => {
+    try {
+      setError(null);
+      await api('/memories', {
+        method: 'POST',
+        body: JSON.stringify({
+          pool,
+          memoryType,
+          title,
+          repoId: repoId || null,
+          problem,
+          solution,
+          errorCodes: splitCsv(errorCodes),
+          techStack: splitCsv(techStack),
+        }),
+      });
+      setTitle('');
+      setProblem('');
+      setSolution('');
+      await loadMemories();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    await api(`/memories/${id}`, { method: 'DELETE' });
+    await loadMemories();
+  };
+
+  const handleExplain = async () => {
+    try {
+      setError(null);
+      setLabResult(
+        await api('/search/explain', {
+          method: 'POST',
+          body: JSON.stringify({
+            query: labQuery,
+            repoId: labRepo || null,
+            filePath: labFile || null,
+            techStack: splitCsv(labTech),
+          }),
+        }),
+      );
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const handlePreviewPromote = async () => {
+    try {
+      setError(null);
+      setPromPreview(
+        await api('/promotions/preview', {
+          method: 'POST',
+          body: JSON.stringify({ memoryId: promId.trim(), targetPool: promTarget }),
+        }),
+      );
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  const handleSubmitPromote = async () => {
+    try {
+      setError(null);
+      await api('/promotions', {
+        method: 'POST',
+        body: JSON.stringify({ memoryId: promId.trim(), targetPool: promTarget }),
+      });
+      await loadPromotions();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <div className="brand">
+          <h1>知微 · Memoria</h1>
+          <p>AI Engineering Memory System</p>
+        </div>
+        <nav>
+          {(
+            [
+              ['dashboard', 'Dashboard 总览'],
+              ['memories', '我的记忆 (L1)'],
+              ['lab', '检索实验室'],
+              ['promote', '知识晋升'],
+              ['embedding', 'Embedding 与索引'],
+              ['privacy', '数据与隐私'],
+            ] as [Tab, string][]
+          ).map(([k, label]) => (
+            <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>
+              {label}
+            </button>
+          ))}
+        </nav>
+        <div className="slogan">
+          让经验沉淀，让知识流动，让智能进化。
+          <br />
+          <span>一人踩坑，多人免疫；一次积累，持续复用。</span>
+        </div>
+      </aside>
+
+      <main className="main">
+        {!token && (
+          <div className="banner">
+            请通过 <code>memoria console</code> 打开，或粘贴 <code>daemon.json</code> 中的 Token：
+            <div className="row" style={{ marginTop: 8 }}>
+              <input value={tokenInput} onChange={(e) => setTokenInput(e.target.value)} placeholder="Bearer Token" />
+              <button className="primary" onClick={handleSaveToken}>连接</button>
+            </div>
+          </div>
+        )}
+        {error && <div className="banner">{error}</div>}
+
+        {tab === 'dashboard' && dashboard && (
+          <section>
+            <h2>个人记忆中心 · Dashboard</h2>
+            <div className="spectrum">
+              <div className="card c-personal">
+                <span className="pill p-personal">Personal Memory</span>
+                <div className="muted">L1-Personal · 个人记忆</div>
+                <div className="kpi">{dashboard.stats.l1PersonalCount}</div>
+              </div>
+              <div className="card c-repo">
+                <span className="pill p-repo">Repository Memory</span>
+                <div className="muted">L1-Repo · 仓库记忆</div>
+                <div className="kpi">{dashboard.stats.l1RepoCount}</div>
+              </div>
+              <div className="card c-team">
+                <span className="pill p-team">Team Knowledge</span>
+                <div className="muted">L2-Team · 团队知识</div>
+                <div className="kpi muted-sm">Phase 2</div>
+              </div>
+              <div className="card c-org">
+                <span className="pill p-org">Organization Wisdom</span>
+                <div className="muted">L3-Org · 组织智慧</div>
+                <div className="kpi muted-sm">Phase 3</div>
+              </div>
+            </div>
+            <div className="grid">
+              <div className="card"><div className="muted">本周新增记忆</div><div className="kpi">{dashboard.stats.newThisWeek}</div></div>
+              <div className="card"><div className="muted">本周检索命中</div><div className="kpi">{dashboard.stats.hitsThisWeek}</div></div>
+              <div className="card"><div className="muted">待晋升知识</div><div className="kpi">{dashboard.stats.pendingPromotions}</div></div>
+              <div className="card"><div className="muted">本地 L0 事件</div><div className="kpi">{dashboard.stats.l0EventsCount}</div></div>
+              <div className="card"><div className="muted">向量索引数</div><div className="kpi">{dashboard.stats.vectorCount}</div></div>
+              <div className="card"><div className="muted">数据库占用</div><div className="kpi">{(dashboard.stats.dbSizeBytes / 1024).toFixed(1)} KB</div></div>
+            </div>
+          </section>
+        )}
+
+        {tab === 'memories' && (
+          <section>
+            <h2>我的记忆（Personal Memory / Repository Memory）</h2>
+            <div className="card form-box">
+              <div className="form-grid">
+                <select value={pool} onChange={(e) => setPool(e.target.value as any)}>
+                  <option value="L1-Personal">L1-Personal（个人记忆）</option>
+                  <option value="L1-Repo">L1-Repo（仓库记忆）</option>
+                </select>
+                <select value={memoryType} onChange={(e) => setMemoryType(e.target.value)}>
+                  <option value="EXPERIENCE">EXPERIENCE</option>
+                  <option value="TROUBLESHOOTING">TROUBLESHOOTING</option>
+                  <option value="PREFERENCE">PREFERENCE（永不晋升）</option>
+                  <option value="CONSTRAINT">CONSTRAINT</option>
+                  <option value="CONVENTION">CONVENTION</option>
+                </select>
+                <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="标题" />
+                <input value={repoId} onChange={(e) => setRepoId(e.target.value)} placeholder="仓库标识（L1-Repo 必填）" />
+                <input value={errorCodes} onChange={(e) => setErrorCodes(e.target.value)} placeholder="错误码（逗号分隔）" />
+                <input value={techStack} onChange={(e) => setTechStack(e.target.value)} placeholder="技术栈（逗号分隔）" />
+              </div>
+              <textarea value={problem} onChange={(e) => setProblem(e.target.value)} placeholder="问题描述" />
+              <textarea value={solution} onChange={(e) => setSolution(e.target.value)} placeholder="解决方案" />
+              <button className="primary" onClick={handleCreate}>保存记忆</button>
+            </div>
+            <div className="row" style={{ marginBottom: 12 }}>
+              <input value={filterQ} onChange={(e) => setFilterQ(e.target.value)} placeholder="搜索记忆..." style={{ maxWidth: 280 }} />
+              <select value={filterPool} onChange={(e) => setFilterPool(e.target.value)} style={{ maxWidth: 180 }}>
+                <option value="">全部池</option>
+                <option value="L1-Personal">L1-Personal</option>
+                <option value="L1-Repo">L1-Repo</option>
+              </select>
+              <button className="secondary" onClick={loadMemories}>查询</button>
+            </div>
+            {memories.map((m) => (
+              <div key={m.id} className="card mem-item">
+                <div className="row spread">
+                  <div>
+                    <span className={`pill ${m.pool === 'L1-Personal' ? 'p-personal' : 'p-repo'}`}>{m.pool}</span>
+                    <span className="pill p-team">{m.priority} · {m.trust}</span>
+                    <strong>{m.title}</strong>
+                  </div>
+                  <div className="row">
+                    <button className="secondary" onClick={() => { setPromId(m.id); setPromTarget(m.pool === 'L1-Personal' ? 'L2-Team' : 'L2-Repo'); setTab('promote'); }}>晋升</button>
+                    <button className="danger" onClick={() => handleDelete(m.id)}>删除</button>
+                  </div>
+                </div>
+                <div className="muted">ID: {m.id} · v{m.version} · 命中 {m.hitCount}</div>
+                {m.problem && <p><b>问题：</b>{m.problem}</p>}
+                {m.solution && <p><b>解法：</b>{m.solution}</p>}
+              </div>
+            ))}
+          </section>
+        )}
+
+        {tab === 'lab' && (
+          <section>
+            <h2>检索实验室（Exact + BM25 + Dense + RRF）</h2>
+            <div className="card form-box">
+              <div className="form-grid">
+                <input value={labQuery} onChange={(e) => setLabQuery(e.target.value)} placeholder="Query / 意图" />
+                <input value={labRepo} onChange={(e) => setLabRepo(e.target.value)} placeholder="Repo" />
+                <input value={labFile} onChange={(e) => setLabFile(e.target.value)} placeholder="File Path" />
+                <input value={labTech} onChange={(e) => setLabTech(e.target.value)} placeholder="Tech Stack" />
+              </div>
+              <button className="primary" onClick={handleExplain}>执行多路检索分析</button>
+            </div>
+            {labResult && (
+              <div className="card">
+                <div className="muted">Trace: {labResult.traceId} · 耗时 {labResult.latencyMs?.toFixed(2)}ms · Tokens {labResult.tokensUsed}/{labResult.tokenBudget}</div>
+                <h3>最终注入内容</h3>
+                <pre>{labResult.injection || '（无召回结果 / 负样本拒答）'}</pre>
+                <h3>过滤与冲突 ({labResult.filtered?.length || 0})</h3>
+                <pre>{JSON.stringify(labResult.filtered, null, 2)}</pre>
+              </div>
+            )}
+          </section>
+        )}
+
+        {tab === 'promote' && (
+          <section>
+            <h2>知识晋升（脱敏预览 + 确定性门禁）</h2>
+            <div className="card form-box">
+              <div className="row">
+                <input value={promId} onChange={(e) => setPromId(e.target.value)} placeholder="记忆 ID" style={{ maxWidth: 340 }} />
+                <select value={promTarget} onChange={(e) => setPromTarget(e.target.value as any)} style={{ maxWidth: 160 }}>
+                  <option value="L2-Repo">L2-Repo</option>
+                  <option value="L2-Team">L2-Team</option>
+                </select>
+                <button className="secondary" onClick={handlePreviewPromote}>门禁与脱敏预览</button>
+                <button className="primary" onClick={handleSubmitPromote}>授权提交</button>
+              </div>
+              {promPreview && <pre>{JSON.stringify(promPreview, null, 2)}</pre>}
+            </div>
+            <h3>晋升记录</h3>
+            <pre>{JSON.stringify(promotions, null, 2)}</pre>
+          </section>
+        )}
+
+        {tab === 'embedding' && (
+          <section>
+            <h2>Embedding 与索引管理</h2>
+            <div className="card">
+              <div className="row" style={{ marginBottom: 12 }}>
+                <button className="secondary" onClick={async () => { await api('/embedding/config', { method: 'PATCH', body: JSON.stringify({ enabled: true }) }); loadEmbedding(); }}>标准模式</button>
+                <button className="secondary" onClick={async () => { await api('/embedding/config', { method: 'PATCH', body: JSON.stringify({ enabled: false }) }); loadEmbedding(); }}>轻量模式 (仅 BM25)</button>
+                <button className="primary" onClick={async () => { await api('/index/rebuild', { method: 'POST' }); loadEmbedding(); }}>重建索引</button>
+              </div>
+              <pre>{JSON.stringify(embStatus, null, 2)}</pre>
+            </div>
+          </section>
+        )}
+
+        {tab === 'privacy' && (
+          <section>
+            <h2>数据与隐私</h2>
+            <div className="card">
+              <p className="muted">L0 原始轨迹与 L1 个人记忆默认只保存在您的本机 SQLite。</p>
+              <div className="row">
+                <button className="primary" onClick={async () => {
+                  const data = await api('/privacy/export');
+                  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                  const a = document.createElement('a');
+                  a.href = URL.createObjectURL(blob);
+                  a.download = 'memoria-export.json';
+                  a.click();
+                }}>导出个人记忆 (JSON)</button>
+                <button className="danger" onClick={() => api('/privacy/purge-events', { method: 'POST', body: JSON.stringify({ olderThanDays: 30 }) })}>清理 30 天前 L0 事件</button>
+              </div>
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}

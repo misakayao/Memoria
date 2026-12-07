@@ -1,0 +1,11 @@
+{
+  "name": "memoria-frontend",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm --workspace=apps/local-console run dev",
+    "build": "npm --workspace=apps/local-console run build"
+  }
+}

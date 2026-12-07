@@ -1,0 +1,33 @@
+[package]
+name = "memoria-daemon"
+description = "知微 Memoria Local Memory Daemon (Axum Loopback HTTP + SQLite + Embedding Worker)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "memoria-daemon"
+path = "src/main.rs"
+
+[dependencies]
+memoria-core.workspace = true
+memoria-security.workspace = true
+memoria-context.workspace = true
+memoria-embedding.workspace = true
+memoria-retrieval.workspace = true
+memoria-storage.workspace = true
+memoria-governance.workspace = true
+memoria-distill.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+rand.workspace = true
+hex.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

@@ -1,0 +1,38 @@
+{
+  "version": "1.0-seed",
+  "description": "知微 Memoria Golden Benchmark v1 种子集（覆盖隐式规范、版本演进、精确排障、冲突覆盖、隔离测试、负样本拒答）",
+  "cases": [
+    {
+      "id": "GB-001",
+      "category": "exact_troubleshooting",
+      "repoId": "github.com/acme/order-service",
+      "techStack": ["spring-boot@3.2"],
+      "query": "HikariPool 获取数据库连接超时",
+      "expectedHitTitles": ["HikariPool 连接池耗尽"]
+    },
+    {
+      "id": "GB-002",
+      "category": "version_evolution",
+      "repoId": "github.com/acme/order-service",
+      "techStack": ["spring-boot@2.7"],
+      "query": "HikariPool 获取数据库连接超时",
+      "expectedFilteredStage": "VERSION"
+    },
+    {
+      "id": "GB-003",
+      "category": "isolation",
+      "repoId": "github.com/acme/other-service",
+      "techStack": ["spring-boot@3.2"],
+      "query": "HikariPool 获取数据库连接超时",
+      "expectedFilteredStage": "SCOPE"
+    },
+    {
+      "id": "GB-004",
+      "category": "negative_abstention",
+      "repoId": "github.com/acme/order-service",
+      "techStack": ["rust"],
+      "query": "如何烹饪红烧肉",
+      "expectedHitTitles": []
+    }
+  ]
+}

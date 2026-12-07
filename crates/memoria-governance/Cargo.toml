@@ -1,0 +1,12 @@
+[package]
+name = "memoria-governance"
+description = "知微 Memoria 确定性治理：晋升门禁、证据独立性、冲突裁决、记忆价值"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memoria-core.workspace = true
+memoria-security.workspace = true
+serde.workspace = true
+chrono.workspace = true
