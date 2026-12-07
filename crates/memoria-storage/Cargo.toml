@@ -17,6 +17,8 @@ serde_json.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 rusqlite.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

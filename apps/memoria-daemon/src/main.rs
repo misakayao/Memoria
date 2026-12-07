@@ -2,8 +2,10 @@
 //!
 //! - 仅监听 127.0.0.1
 //! - 随机访问令牌 + Host/Origin 校验 + CSP
-//! - 本地 SQLite + FTS5 + Embedding Worker
-//! - 静态托管 React 管理端（若尚未构建则自动使用内置个人记忆中心页面）
+//! - 本地 SQLite + FTS5 + Embedding Worker + Outbox 后台指数退避重试
+//! - 透明 LLM Proxy (/proxy/v1/chat/completions, /proxy/v1/messages) + Prometheus /metrics
+
+mod proxy;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -18,7 +20,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use clap::Parser;
-use memoria_context::extract_error_codes;
+use memoria_context::{extract_error_codes, parse_file_ast};
 use memoria_core::brand;
 use memoria_core::evidence::{contributor_hash, independence_key};
 use memoria_core::util::new_id;
@@ -26,8 +28,9 @@ use memoria_core::{
     AgentEvent, EventType, EvidenceRecord, EvidenceSource, MemoryDraft, MemoryPatch, MemoryType,
     MemoryUnit, Pool, VerificationStatus,
 };
+use memoria_distill::llm::{ActiveExtractor, LlmExtractor, LlmExtractorConfig};
 use memoria_distill::{DistillOp, MemoryExtractor, RuleExtractor};
-use memoria_embedding::EmbeddingWorker;
+use memoria_embedding::{EmbeddingWorker, OpenAiEmbedConfig};
 use memoria_governance::{evaluate_promotion, PromotionPolicy, PromotionStage};
 use memoria_retrieval::{RetrievalContext, RetrievalEngine};
 use memoria_security::sanitize;
@@ -76,19 +79,42 @@ struct Args {
     /// 默认所属团队 ID
     #[arg(long, env = "MEMORIA_TEAM_ID")]
     team_id: Option<String>,
+    /// 可选：OpenAI 兼容 Embedding 服务地址（如 Ollama http://127.0.0.1:11434/v1）
+    #[arg(long, env = "MEMORIA_EMBEDDING_URL")]
+    embedding_url: Option<String>,
+    #[arg(long, env = "MEMORIA_EMBEDDING_MODEL", default_value = "bge-m3")]
+    embedding_model: String,
+    #[arg(long, env = "MEMORIA_EMBEDDING_API_KEY")]
+    embedding_api_key: Option<String>,
+    #[arg(long, env = "MEMORIA_EMBEDDING_DIM", default_value_t = 1024)]
+    embedding_dim: usize,
+    /// 可选：LLM 记忆提取器地址（OpenAI 兼容 /v1）
+    #[arg(long, env = "MEMORIA_LLM_URL")]
+    llm_url: Option<String>,
+    #[arg(long, env = "MEMORIA_LLM_MODEL", default_value = "gpt-4o-mini")]
+    llm_model: String,
+    #[arg(long, env = "MEMORIA_LLM_API_KEY")]
+    llm_api_key: Option<String>,
+    /// 可选：透明 LLM Proxy 上游地址（Cursor / OpenCode / Aider 无感接入）
+    #[arg(long, env = "MEMORIA_UPSTREAM_LLM_URL")]
+    upstream_llm_url: Option<String>,
+    #[arg(long, env = "MEMORIA_UPSTREAM_LLM_KEY")]
+    upstream_llm_key: Option<String>,
 }
 
-struct AppState {
-    store: LocalStore,
-    embedder: Arc<EmbeddingWorker>,
-    extractor: RuleExtractor,
-    remote: Option<RemoteClient>,
-    org_id: Option<String>,
-    team_id: Option<String>,
-    user_id: String,
-    token: String,
-    port: u16,
-    started_at: chrono::DateTime<Utc>,
+pub(crate) struct AppState {
+    pub(crate) store: LocalStore,
+    pub(crate) embedder: Arc<EmbeddingWorker>,
+    pub(crate) extractor: ActiveExtractor,
+    pub(crate) remote: Option<RemoteClient>,
+    pub(crate) org_id: Option<String>,
+    pub(crate) team_id: Option<String>,
+    pub(crate) upstream_llm_url: Option<String>,
+    pub(crate) upstream_llm_key: Option<String>,
+    pub(crate) user_id: String,
+    pub(crate) token: String,
+    pub(crate) port: u16,
+    pub(crate) started_at: chrono::DateTime<Utc>,
 }
 
 #[derive(Serialize)]
@@ -155,7 +181,32 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let db_path = data_dir.join("local-memory.db");
     let store = LocalStore::open(&db_path)?;
-    let embedder = Arc::new(EmbeddingWorker::builtin(!args.lite));
+    let embedder = if let Some(url) = args.embedding_url.filter(|s| !s.trim().is_empty()) {
+        tracing::info!(url = %url, model = %args.embedding_model, "using OpenAI-compatible remote embedder");
+        Arc::new(EmbeddingWorker::openai_compatible(
+            OpenAiEmbedConfig {
+                base_url: url,
+                model: args.embedding_model,
+                api_key: args.embedding_api_key,
+                dimension: args.embedding_dim,
+                timeout_secs: 10,
+            },
+            !args.lite,
+        ))
+    } else {
+        Arc::new(EmbeddingWorker::builtin(!args.lite))
+    };
+    let extractor = if let Some(url) = args.llm_url.filter(|s| !s.trim().is_empty()) {
+        tracing::info!(url = %url, model = %args.llm_model, "using LLM memory extractor (with RuleExtractor fallback)");
+        ActiveExtractor::Llm(LlmExtractor::new(LlmExtractorConfig {
+            base_url: url,
+            model: args.llm_model,
+            api_key: args.llm_api_key,
+            timeout_secs: 20,
+        }))
+    } else {
+        ActiveExtractor::Rule(RuleExtractor::new())
+    };
     let user_id = args.user_id.unwrap_or_else(default_user_id);
     let token = args.token.unwrap_or_else(random_token);
 
@@ -169,17 +220,19 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         store,
         embedder: embedder.clone(),
-        extractor: RuleExtractor::new(),
+        extractor,
         remote,
         org_id: args.org_id,
         team_id: args.team_id,
+        upstream_llm_url: args.upstream_llm_url,
+        upstream_llm_key: args.upstream_llm_key,
         user_id: user_id.clone(),
         token: token.clone(),
         port: args.port,
         started_at: Utc::now(),
     });
 
-    // 定时空闲卸载 Embedding 模型（资源控制）
+    // 后台任务 1：定时空闲卸载 Embedding 模型（资源控制）
     let emb_bg = embedder.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -188,6 +241,41 @@ async fn main() -> anyhow::Result<()> {
             if emb_bg.maybe_unload() {
                 tracing::info!("embedding model unloaded after idle timeout");
             }
+        }
+    });
+
+    // 后台任务 2：Outbox 指数退避重试 Worker（设计文档 12.5）
+    let outbox_state = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tick.tick().await;
+            let Some(remote) = outbox_state.remote.clone() else { continue };
+            let st_clone = outbox_state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(due) = st_clone.store.due_outbox() {
+                    for item in due {
+                        if item.kind == "PROMOTION_SUBMIT" {
+                            if let Ok(pkg) = serde_json::from_value::<PromotionPackage>(item.payload) {
+                                match remote.submit_promotion(&pkg) {
+                                    Ok(_) => {
+                                        let _ = st_clone.store.mark_outbox_sent(&item.id);
+                                        tracing::info!(outbox_id = %item.id, "outbox promotion flushed to server");
+                                    }
+                                    Err(e) => {
+                                        let _ = st_clone.store.mark_outbox_retry(
+                                            &item.id,
+                                            item.attempts + 1,
+                                            &e.to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
         }
     });
 
@@ -235,6 +323,9 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app = Router::new()
         .route("/local/v1/daemon/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
+        .route("/proxy/v1/chat/completions", post(proxy::proxy_chat_completions))
+        .route("/proxy/v1/messages", post(proxy::proxy_anthropic_messages))
         .nest("/local/v1", protected_api)
         .with_state(state);
 
@@ -618,7 +709,7 @@ async fn explain_search(
     Ok(Json(result))
 }
 
-fn enrich_context(ctx: &mut RetrievalContext) {
+pub(crate) fn enrich_context(ctx: &mut RetrievalContext) {
     if ctx.error_codes.is_empty() {
         let mut combined = ctx.query.clone();
         if let Some(e) = &ctx.error_message {
@@ -627,6 +718,53 @@ fn enrich_context(ctx: &mut RetrievalContext) {
         }
         ctx.error_codes = extract_error_codes(&combined);
     }
+    if ctx.symbols.is_empty() {
+        if let Some(fp) = ctx.file_path.as_deref() {
+            let p = std::path::Path::new(fp);
+            if p.is_file() {
+                if let Some(ast) = parse_file_ast(p) {
+                    ctx.symbols = ast.symbols;
+                }
+            }
+        }
+    }
+}
+
+async fn prometheus_metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let st2 = st.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        let stats = st2.store.dashboard_stats(&st2.user_id).ok();
+        let outbox = st2.store.pending_outbox().map(|v| v.len()).unwrap_or(0);
+        let emb = st2.embedder.status();
+        let (p, r, l0, vecs) = stats
+            .map(|s| (s.l1_personal_count, s.l1_repo_count, s.l0_events_count, s.vector_count))
+            .unwrap_or((0, 0, 0, 0));
+        format!(
+            "# HELP memoria_l1_memories_total Local L1 memories by pool\n\
+             # TYPE memoria_l1_memories_total gauge\n\
+             memoria_l1_memories_total{{pool=\"L1-Personal\"}} {p}\n\
+             memoria_l1_memories_total{{pool=\"L1-Repo\"}} {r}\n\
+             # HELP memoria_l0_events_total Local L0 engineering events\n\
+             # TYPE memoria_l0_events_total gauge\n\
+             memoria_l0_events_total {l0}\n\
+             # HELP memoria_vectors_total Indexed embedding vectors\n\
+             # TYPE memoria_vectors_total gauge\n\
+             memoria_vectors_total {vecs}\n\
+             # HELP memoria_outbox_pending Pending outbox promotion items\n\
+             # TYPE memoria_outbox_pending gauge\n\
+             memoria_outbox_pending {outbox}\n\
+             # HELP memoria_embedding_calls_total Total embedding inference calls\n\
+             # TYPE memoria_embedding_calls_total counter\n\
+             memoria_embedding_calls_total {}\n",
+            emb.total_calls
+        )
+    })
+    .await
+    .unwrap_or_default();
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
 }
 
 async fn ingest_event(

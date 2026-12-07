@@ -26,7 +26,7 @@ use memoria_core::{
     MemoryUnit, Pool, Priority, RelationKind, SourceKind, TrustLevel,
 };
 use memoria_distill::skill::synthesize_skill;
-use memoria_embedding::EmbeddingWorker;
+use memoria_embedding::{EmbeddingWorker, OpenAiEmbedConfig};
 use memoria_governance::{cascade_rollback_ids, find_l3_candidates};
 use memoria_organization::{
     authorize, resolve_policy, Action, AuditLog, EntityStatus, Membership, MembershipStatus,
@@ -36,6 +36,7 @@ use memoria_organization::{
 use memoria_retrieval::RetrievalEngine;
 use memoria_security::sanitize;
 use memoria_storage::enterprise::EnterpriseStore;
+use memoria_storage::postgres::PostgresBackend;
 use memoria_sync::{PromotionPackage, RemoteHit, RemoteRetrieveRequest, RemoteRetrieveResponse};
 use serde::Deserialize;
 use serde_json::json;
@@ -57,11 +58,33 @@ struct Args {
     dev_auth: bool,
     #[arg(long, env = "MEMORIA_ENTERPRISE_CONSOLE_DIR")]
     console_dir: Option<PathBuf>,
+    /// 生产级 PostgreSQL + pgvector 连接串（不配置时使用嵌入式 SQLite）
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: Option<String>,
+    /// 生产级 OIDC Issuer（自动发现 /.well-known/openid-configuration）
+    #[arg(long, env = "MEMORIA_OIDC_ISSUER")]
+    oidc_issuer: Option<String>,
+    /// 直接指定 OIDC JWKS URL
+    #[arg(long, env = "MEMORIA_OIDC_JWKS_URL")]
+    oidc_jwks_url: Option<String>,
+    #[arg(long, env = "MEMORIA_OIDC_AUDIENCE")]
+    oidc_audience: Option<String>,
+    /// 服务端统一 Embedding 服务地址（OpenAI 兼容 /v1）
+    #[arg(long, env = "MEMORIA_EMBEDDING_URL")]
+    embedding_url: Option<String>,
+    #[arg(long, env = "MEMORIA_EMBEDDING_MODEL", default_value = "bge-m3")]
+    embedding_model: String,
+    #[arg(long, env = "MEMORIA_EMBEDDING_API_KEY")]
+    embedding_api_key: Option<String>,
+    #[arg(long, env = "MEMORIA_EMBEDDING_DIM", default_value_t = 1024)]
+    embedding_dim: usize,
 }
 
 struct ServerState {
     store: EnterpriseStore,
+    postgres: Option<PostgresBackend>,
     embedder: Arc<EmbeddingWorker>,
+    oidc: Option<Arc<jwt::OidcJwksVerifier>>,
     jwt_secret: String,
     dev_auth: bool,
     started_at: chrono::DateTime<Utc>,
@@ -111,9 +134,58 @@ async fn main() -> anyhow::Result<()> {
     let store = EnterpriseStore::open(data_dir.join("enterprise-memory.db"))?;
     bootstrap_platform_admin(&store)?;
 
+    let postgres = if let Some(url) = args.database_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        tracing::info!("connecting to PostgreSQL + pgvector backend...");
+        match PostgresBackend::connect(url).await {
+            Ok(pg) => {
+                tracing::info!("PostgreSQL + pgvector + RLS connected and migrated");
+                Some(pg)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to connect PostgreSQL, falling back to embedded store");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let oidc = if args.oidc_issuer.is_some() || args.oidc_jwks_url.is_some() {
+        match jwt::OidcJwksVerifier::from_config(args.oidc_issuer, args.oidc_jwks_url, args.oidc_audience) {
+            Ok(v) => {
+                tracing::info!("OIDC RS256 JWKS verifier enabled");
+                Some(Arc::new(v))
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "OIDC JWKS init failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let embedder = if let Some(url) = args.embedding_url.filter(|s| !s.trim().is_empty()) {
+        tracing::info!(url = %url, model = %args.embedding_model, "using OpenAI-compatible server embedder");
+        Arc::new(EmbeddingWorker::openai_compatible(
+            OpenAiEmbedConfig {
+                base_url: url,
+                model: args.embedding_model,
+                api_key: args.embedding_api_key,
+                dimension: args.embedding_dim,
+                timeout_secs: 10,
+            },
+            true,
+        ))
+    } else {
+        Arc::new(EmbeddingWorker::builtin(true))
+    };
+
     let state = Arc::new(ServerState {
         store,
-        embedder: Arc::new(EmbeddingWorker::builtin(true)),
+        postgres,
+        embedder,
+        oidc,
         jwt_secret: args.jwt_secret,
         dev_auth: args.dev_auth,
         started_at: Utc::now(),
@@ -199,6 +271,7 @@ fn build_router(state: Arc<ServerState>, console_dir: Option<PathBuf>) -> Router
 
     let mut app = Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
         .route("/api/v1/auth/dev-token", post(issue_dev_token))
         .nest("/api/v1", protected)
         .with_state(state);
@@ -211,7 +284,7 @@ fn build_router(state: Arc<ServerState>, console_dir: Option<PathBuf>) -> Router
     app
 }
 
-/// JWT 认证中间件：解析 `sub` 并加载 `Principal` 注入 Request Extensions。
+/// JWT 认证中间件：优先 OIDC RS256 JWKS 校验，开发模式下兼容 HS256。
 async fn jwt_auth(
     State(st): State<Arc<ServerState>>,
     mut req: Request,
@@ -222,8 +295,26 @@ async fn jwt_auth(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let claims = jwt::verify_hs256(token, &st.jwt_secret).map_err(|_| StatusCode::UNAUTHORIZED)?;
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .to_string();
+
+    let claims = if let Some(oidc) = st.oidc.clone() {
+        let tok_c = token.clone();
+        match tokio::task::spawn_blocking(move || oidc.verify_rs256(&tok_c))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+        {
+            Some(c) => c,
+            None if st.dev_auth => {
+                jwt::verify_hs256(&token, &st.jwt_secret).map_err(|_| StatusCode::UNAUTHORIZED)?
+            }
+            None => return Err(StatusCode::UNAUTHORIZED),
+        }
+    } else {
+        jwt::verify_hs256(&token, &st.jwt_secret).map_err(|_| StatusCode::UNAUTHORIZED)?
+    };
+
     let principal = st
         .store
         .load_principal(&claims.sub)
@@ -233,13 +324,58 @@ async fn jwt_auth(
 }
 
 async fn health(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
+    let pg_ok = match &st.postgres {
+        Some(pg) => Some(pg.ping().await),
+        None => None,
+    };
     Json(json!({
         "status": "ok",
         "service": "memoria-server",
         "product": brand::PRODUCT_NAME_ZH,
         "version": brand::VERSION,
+        "postgresEnabled": st.postgres.is_some(),
+        "postgresHealthy": pg_ok,
+        "oidcEnabled": st.oidc.is_some(),
         "startedAt": st.started_at,
     }))
+}
+
+async fn prometheus_metrics(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
+    let a = st.store.analytics(None).ok();
+    let body = if let Some(a) = a {
+        format!(
+            "# HELP memoria_server_organizations_total Total organizations\n\
+             # TYPE memoria_server_organizations_total gauge\n\
+             memoria_server_organizations_total {}\n\
+             # HELP memoria_server_memories_total Shared memories by pool\n\
+             # TYPE memoria_server_memories_total gauge\n\
+             memoria_server_memories_total{{pool=\"L2-Repo\"}} {}\n\
+             memoria_server_memories_total{{pool=\"L2-Team\"}} {}\n\
+             memoria_server_memories_total{{pool=\"L3-Org\"}} {}\n\
+             # HELP memoria_server_canary_memories Canary rollout memories\n\
+             # TYPE memoria_server_canary_memories gauge\n\
+             memoria_server_canary_memories {}\n\
+             # HELP memoria_server_pending_promotions Pending promotion requests\n\
+             # TYPE memoria_server_pending_promotions gauge\n\
+             memoria_server_pending_promotions {}\n\
+             # HELP memoria_server_retrievals_total Enterprise retrieval calls\n\
+             # TYPE memoria_server_retrievals_total counter\n\
+             memoria_server_retrievals_total {}\n",
+            a.organizations,
+            a.l2_repo_memories,
+            a.l2_team_memories,
+            a.l3_org_memories,
+            a.canary_memories,
+            a.pending_promotions,
+            a.retrieval_calls,
+        )
+    } else {
+        String::new()
+    };
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
 }
 
 #[derive(Deserialize)]
@@ -260,6 +396,8 @@ async fn issue_dev_token(
     let claims = jwt::Claims {
         sub: req.user_id.clone(),
         email: req.email,
+        iss: None,
+        aud: None,
         iat: now,
         exp: now + 86_400 * 7,
     };

@@ -2,6 +2,9 @@
 //!
 //! 四维 Coding 上下文感知：空间（仓库/文件/Diff）、符号、异常（错误码/堆栈）、技术栈。
 
+pub mod ast;
+pub use ast::{parse_file_ast, parse_source_ast, AstSummary};
+
 use std::collections::BTreeSet;
 use std::path::Path;
 

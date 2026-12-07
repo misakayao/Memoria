@@ -35,16 +35,16 @@ L0 工程轨迹 ──▶ Personal Memory ──▶ Repository Memory ──▶ 
 |---|---|---|
 | `memoria-core` | ✅ | MemoryUnit、五池、可信度、生命周期状态机、约束优先级、AgentEvent |
 | `memoria-security` | ✅ | DLP 敏感信息检测与脱敏 |
-| `memoria-context` | ✅ | 终端错误/错误码提取、技术栈识别、Git 仓库标识 |
-| `memoria-embedding` | ✅ | Provider 抽象 + 轻量 Hashing Embedder + 懒加载单并发 Worker |
+| `memoria-context` | ✅ | Tree-sitter 多语言 AST（Rust/TS/TSX/Python/Go/Java）、错误码、技术栈、Git 仓库识别 |
+| `memoria-embedding` | ✅ | OpenAI 兼容远程向量（Ollama/vLLM/BGE-M3）、可选 `--features fastembed` ONNX、`HttpReranker` |
 | `memoria-retrieval` | ✅ | 中英文/代码标识符分词、Exact、BM25、Dense、RRF、冲突裁决、Token Budget |
-| `memoria-storage` | ✅ | 本地 SQLite+FTS5 与企业多租户存储（附 PostgreSQL + pgvector + RLS + Skills 迁移脚本） |
+| `memoria-storage` | ✅ | 本地 SQLite+FTS5+Outbox 重试 与 生产级 PostgreSQL + pgvector + RLS 驱动 |
 | `memoria-governance` | ✅ | 状态转换校验、晋升门禁、证据独立性、记忆价值、L3 跨团队泛化、派生级联回滚 |
-| `memoria-distill` | ✅ | 会话轨迹分析（Fail→Pass）、ADD/UPDATE/NOOP 去重、Knowledge→Skill 能力固化 |
+| `memoria-distill` | ✅ | 确定性规则提取 + 可插拔 `LlmExtractor`（自动降级回退）+ Knowledge→Skill 固化 |
 | `memoria-organization` | ✅ | Platform → Org → Team → Repo 模型、9 角色 RBAC+ABAC、策略继承、审计 |
 | `memoria-sync` | ✅ | `PromotionPackage` 协议、问题+解法双重聚类指纹、远程联合检索客户端 |
-| `memoria-daemon` | ✅ | Axum Local API（Loopback + Token + Origin 校验）+ 远程联合检索与故障降级 |
-| `memoria-server` | ✅ | Enterprise Memory Server（JWT、L2/L3、Canary、跨团队泛化、过期复验、级联回滚、Skills） |
+| `memoria-daemon` | ✅ | Axum Local API + Outbox 指数退避 Worker + 透明 LLM Proxy (`/proxy/v1/*`) + `/metrics` |
+| `memoria-server` | ✅ | Enterprise Server（OIDC RS256 JWKS + HS256、PostgreSQL+pgvector、Canary、L3、Skills、`/metrics`） |
 | `memoria-cli` | ✅ | `memoria` 命令行（含 `skill` 固化）+ Claude Code Hooks 适配器 |
 | `frontend/apps/local-console` | ✅ | React 个人记忆中心（`/memory`） |
 | `frontend/apps/enterprise-console` | ✅ | React 企业知识治理平台（`/console`，含 L3 泛化与 Skills 能力库） |

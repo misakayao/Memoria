@@ -5,6 +5,7 @@
 //! 实现 [`memoria_retrieval::MemoryCorpus`]，确保查询阶段执行 user_id 隔离。
 
 pub mod enterprise;
+pub mod postgres;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -645,6 +646,77 @@ impl LocalStore {
             });
         }
         Ok(out)
+    }
+
+    /// 查询已到重试时间的 PENDING Outbox 任务（指数退避）。
+    pub fn due_outbox(&self) -> StorageResult<Vec<OutboxItem>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, payload, status, attempts, created_at FROM event_outbox
+             WHERE status = 'PENDING' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
+             ORDER BY created_at ASC LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, kind, p, status, attempts, c_s) = r?;
+            let created_at = DateTime::parse_from_rfc3339(&c_s)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            out.push(OutboxItem {
+                id,
+                kind,
+                payload: serde_json::from_str(&p).unwrap_or(serde_json::Value::Null),
+                status,
+                attempts,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn mark_outbox_sent(&self, id: &str) -> StorageResult<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute("UPDATE event_outbox SET status = 'SENT' WHERE id = ?1", params![id])?;
+        conn.execute(
+            "UPDATE promotion_candidates SET status = 'SUBMITTED', updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_outbox_retry(&self, id: &str, attempts: i64, err: &str) -> StorageResult<()> {
+        let conn = self.lock()?;
+        // 指数退避：15s, 30s, 60s, 120s, 240s；超过 6 次进入死信队列 (DEAD)
+        if attempts >= 6 {
+            conn.execute(
+                "UPDATE event_outbox SET status = 'DEAD', attempts = ?1, last_error = ?2 WHERE id = ?3",
+                params![attempts, err, id],
+            )?;
+            conn.execute(
+                "UPDATE promotion_candidates SET status = 'FAILED', updated_at = ?1 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), id],
+            )?;
+        } else {
+            let backoff_secs = 15i64 * (1i64 << (attempts.saturating_sub(1).min(5)));
+            let next = (Utc::now() + Duration::seconds(backoff_secs)).to_rfc3339();
+            conn.execute(
+                "UPDATE event_outbox SET attempts = ?1, next_attempt_at = ?2, last_error = ?3 WHERE id = ?4",
+                params![attempts, next, err, id],
+            )?;
+        }
+        Ok(())
     }
 
     // ==================== Observability & Dashboard ====================

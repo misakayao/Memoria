@@ -8,5 +8,16 @@ license.workspace = true
 [dependencies]
 memoria-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
+ureq.workspace = true
+
+[features]
+default = []
+# 启用后可使用本地 ONNX FastEmbed (BGE-small-zh-v1.5)
+fastembed = ["dep:fastembed"]
+
+[dependencies.fastembed]
+version = "4"
+optional = true

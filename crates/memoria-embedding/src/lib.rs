@@ -4,8 +4,14 @@
 //! - [`HashingEmbedder`]：零依赖的 Feature-Hashing 轻量向量，保证无模型时 Dense 通道可用；
 //! - [`EmbeddingWorker`]：懒加载、单并发、空闲卸载、调用统计（个人电脑资源控制）。
 //!
-//! FastEmbed-rs / ONNX Runtime（BGE-small-zh 等）作为后续 Provider 接入，
+//! FastEmbed-rs / ONNX Runtime（BGE-small-zh 等）作为可选 Provider 接入，
 //! 不同 `model_id` 的向量处于独立命名空间，禁止混合排序。
+
+pub mod providers;
+
+pub use providers::{HttpReranker, OpenAiCompatibleEmbedder, OpenAiEmbedConfig, Reranker};
+#[cfg(feature = "fastembed")]
+pub use providers::FastEmbedLocalProvider;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -218,6 +224,20 @@ impl EmbeddingWorker {
         Self::new(
             info,
             Box::new(|| Ok(Arc::new(HashingEmbedder::new(256)) as Arc<dyn EmbeddingProvider>)),
+            enabled,
+            Duration::from_secs(600),
+        )
+    }
+
+    /// 使用 OpenAI 兼容远程 Embedding 服务（Ollama / vLLM / OpenAI / BGE HTTP）。
+    pub fn openai_compatible(cfg: OpenAiEmbedConfig, enabled: bool) -> Self {
+        let probe = OpenAiCompatibleEmbedder::new(cfg.clone());
+        let info = probe.info().clone();
+        Self::new(
+            info,
+            Box::new(move || {
+                Ok(Arc::new(OpenAiCompatibleEmbedder::new(cfg.clone())) as Arc<dyn EmbeddingProvider>)
+            }),
             enabled,
             Duration::from_secs(600),
         )
