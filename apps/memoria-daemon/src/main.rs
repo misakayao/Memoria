@@ -979,45 +979,77 @@ fn read_opencode_sessions(
         .unwrap_or_default();
 
     let mut out = Vec::new();
-    let Ok(mut msg_stmt) = conn.prepare(
+    // 双向采样：取前 20 条（原始问题）+ 后 50 条（最终修复结论与验证结果），彻底解决长会话结尾被截断的问题
+    let Ok(mut head_stmt) = conn.prepare(
         "SELECT m.data, p.data
          FROM message m
          JOIN part p ON p.message_id = m.id
          WHERE m.session_id = ?1
          ORDER BY m.time_created ASC, p.time_created ASC
-         LIMIT 120",
+         LIMIT 25",
+    ) else {
+        return out;
+    };
+    let Ok(mut tail_stmt) = conn.prepare(
+        "SELECT m.data, p.data
+         FROM message m
+         JOIN part p ON p.message_id = m.id
+         WHERE m.session_id = ?1
+         ORDER BY m.time_created DESC, p.time_created DESC
+         LIMIT 60",
     ) else {
         return out;
     };
 
+    let extract_turn = |m_json: &str, p_json: &str| -> Option<String> {
+        let m_val = serde_json::from_str::<serde_json::Value>(m_json).ok()?;
+        let p_val = serde_json::from_str::<serde_json::Value>(p_json).ok()?;
+        let role = m_val.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let ptype = p_val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if ptype != "text" {
+            return None;
+        }
+        let t = p_val.get("text").and_then(|v| v.as_str())?.trim();
+        if t.chars().count() < 6 {
+            return None;
+        }
+        let snippet: String = t.chars().take(1500).collect();
+        if role == "user" {
+            Some(format!("User: {snippet}"))
+        } else if role == "assistant" {
+            Some(format!("Assistant: {snippet}"))
+        } else {
+            None
+        }
+    };
+
     for (sid, title, dir) in rows {
         let mut turns = Vec::new();
-        if let Ok(pairs) = msg_stmt.query_map([&sid], |r| {
+        if let Ok(pairs) = head_stmt.query_map([&sid], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }) {
-            for pair in pairs.flatten() {
-                let Ok(m_val) = serde_json::from_str::<serde_json::Value>(&pair.0) else {
-                    continue;
-                };
-                let Ok(p_val) = serde_json::from_str::<serde_json::Value>(&pair.1) else {
-                    continue;
-                };
-                let role = m_val.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                let ptype = p_val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if ptype == "text" {
-                    if let Some(txt) = p_val.get("text").and_then(|v| v.as_str()) {
-                        let t = txt.trim();
-                        if t.len() < 4 {
-                            continue;
-                        }
-                        let snippet: String = t.chars().take(600).collect();
-                        if role == "user" {
-                            turns.push(format!("User: {snippet}"));
-                        } else if role == "assistant" {
-                            turns.push(format!("Assistant: {snippet}"));
-                        }
+            for (m, p) in pairs.flatten() {
+                if let Some(t) = extract_turn(&m, &p) {
+                    if !turns.contains(&t) {
+                        turns.push(t);
                     }
                 }
+            }
+        }
+        let mut tail_turns = Vec::new();
+        if let Ok(pairs) = tail_stmt.query_map([&sid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (m, p) in pairs.flatten() {
+                if let Some(t) = extract_turn(&m, &p) {
+                    tail_turns.push(t);
+                }
+            }
+        }
+        tail_turns.reverse();
+        for t in tail_turns {
+            if !turns.contains(&t) {
+                turns.push(t);
             }
         }
         if turns.len() >= 2 {

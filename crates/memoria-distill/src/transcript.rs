@@ -297,7 +297,11 @@ fn extract_text_from_json_entry(v: &Value) -> String {
     String::new()
 }
 
-/// 从对话/排障日志中提炼结构化问题、根因、解法与错误码。
+/// 从对话/排障日志中提炼结构化问题、根因、解法、反模式与错误码。
+/// 核心策略：
+/// 1. 过滤过程性废话（"我先查看..." / "Let me check..." / 寒暄 / 斜杠命令模板）；
+/// 2. Problem 取前部高信号用户诉求；RootCause / Solution / AntiPattern 按工程信号密度+尾优先打分；
+/// 3. 价值门禁（Value Gate）：若会话无明确工程结论/修复/方案，宁缺毋滥返回空，绝不强行凑数。
 fn extract_from_conversation(
     text: &str,
     session_id: &str,
@@ -307,88 +311,129 @@ fn extract_from_conversation(
     let error_codes = extract_error_codes(text);
     let symbols = extract_symbols(text);
 
-    let mut problem_lines = Vec::new();
-    let mut root_cause_lines = Vec::new();
-    let mut solution_lines = Vec::new();
+    // 拆分为带角色和位置索引的语义片段
+    let mut user_segments: Vec<(usize, String)> = Vec::new();
+    let mut assistant_segments: Vec<(usize, String)> = Vec::new();
+    let mut plain_segments: Vec<(usize, String)> = Vec::new();
 
-    for raw_line in text.lines() {
+    for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
-        if line.len() < 4 {
+        if line.len() < 8 {
             continue;
         }
         let lower = line.to_lowercase();
-        let is_problem = lower.starts_with("user:")
-            || line.starts_with("问题")
-            || lower.starts_with("problem:")
-            || lower.contains("error")
-            || lower.contains("exception")
-            || line.contains("报错")
-            || line.contains("超时")
-            || line.contains("失败")
-            || line.contains("异常");
-        let is_root = line.starts_with("根因")
-            || line.contains("原因")
-            || lower.starts_with("root cause")
-            || lower.contains("because");
-        let is_solution = lower.starts_with("assistant:")
-            || line.starts_with("解法")
-            || line.starts_with("解决")
-            || line.starts_with("修复")
-            || line.starts_with("方案")
-            || lower.starts_with("solution:")
-            || lower.starts_with("fix:")
-            || line.contains("改为")
-            || line.contains("通过")
-            || line.contains("配置")
-            || line.contains("确保");
-
-        if is_root && root_cause_lines.len() < 2 {
-            root_cause_lines.push(strip_prefix_label(line));
-        } else if is_solution && solution_lines.len() < 3 {
-            solution_lines.push(strip_prefix_label(line));
-        } else if is_problem && problem_lines.len() < 3 {
-            problem_lines.push(strip_prefix_label(line));
+        if lower.starts_with("user:") {
+            let clean = strip_prefix_label(line);
+            if !is_noise_or_chatter(&clean) {
+                user_segments.push((idx, clean));
+            }
+        } else if lower.starts_with("assistant:") {
+            let clean = strip_prefix_label(line);
+            // Assistant 回复常包含多条要点，按句/markdown 小节拆分以便精准评分
+            for sub in split_meaningful_chunks(&clean) {
+                if !is_noise_or_chatter(&sub) {
+                    assistant_segments.push((idx, sub));
+                }
+            }
+        } else if !is_noise_or_chatter(line) {
+            plain_segments.push((idx, line.to_string()));
         }
     }
 
-    if problem_lines.is_empty() && solution_lines.is_empty() {
-        // 兜底：取首尾有效行
-        let non_empty: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.len() >= 6)
-            .collect();
-        if non_empty.len() < 2 {
-            return Vec::new();
+    let total_lines = text.lines().count().max(1);
+
+    // 1) 提取 Problem：优先从用户首条真实诉求或带问题关键词的句子提取
+    let mut problem_candidates: Vec<(i32, String)> = Vec::new();
+    for (i, (pos, seg)) in user_segments.iter().enumerate() {
+        let mut score = 2;
+        if i == 0 {
+            score += 3;
         }
-        problem_lines.push(strip_prefix_label(non_empty[0]));
-        solution_lines.push(strip_prefix_label(non_empty[non_empty.len() - 1]));
+        if has_problem_signal(seg) {
+            score += 4;
+        }
+        if seg.contains('`') || seg.contains(".py") || seg.contains(".rs") || seg.contains(".ts") {
+            score += 2;
+        }
+        if *pos < total_lines / 2 {
+            score += 1;
+        }
+        problem_candidates.push((score, seg.clone()));
     }
-    // 跳过仅含子代理交接套话、无真实用户问题的低信息量会话
-    if problem_lines.is_empty()
-        && solution_lines
-            .iter()
-            .all(|s| s.contains("reported to the caller") || s.len() < 12)
+    for (_, seg) in &plain_segments {
+        if has_problem_signal(seg) {
+            problem_candidates.push((5, seg.clone()));
+        }
+    }
+    problem_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let problem_lines: Vec<String> = dedup_take(&problem_candidates, 2);
+
+    // 2) 提取 Solution：尾优先 + 工程信息密度打分（跳过纯过程叙述）
+    let mut solution_candidates: Vec<(i32, String)> = Vec::new();
+    let pool_for_sol: Vec<(usize, String)> = if !assistant_segments.is_empty() {
+        assistant_segments.clone()
+    } else {
+        plain_segments.clone()
+    };
+    for (pos, seg) in &pool_for_sol {
+        let sig = score_solution_signal(seg, *pos, total_lines);
+        if sig >= 4 {
+            solution_candidates.push((sig, seg.clone()));
+        }
+    }
+    solution_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let solution_lines: Vec<String> = dedup_take(&solution_candidates, 3);
+
+    // 3) 提取 RootCause & AntiPattern（同时扫描 assistant 与 plain 段落，保留显式“根因：”标签）
+    let mut root_candidates: Vec<(i32, String)> = Vec::new();
+    let mut anti_candidates: Vec<(i32, String)> = Vec::new();
+    for (pos, seg) in pool_for_sol
+        .iter()
+        .chain(plain_segments.iter())
+        .chain(user_segments.iter())
     {
+        if has_root_cause_signal(seg) {
+            let tail_bonus = if *pos >= total_lines / 2 { 2 } else { 0 };
+            root_candidates.push((5 + tail_bonus, strip_prefix_label(seg)));
+        }
+        if has_anti_pattern_signal(seg) {
+            anti_candidates.push((5, strip_prefix_label(seg)));
+        }
+    }
+    root_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    anti_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let root_cause_lines = dedup_take(&root_candidates, 2);
+    let anti_lines = dedup_take(&anti_candidates, 1);
+
+    // 4) 价值门禁（Value Gate）：必须有至少 1 条高信号 Solution，且存在明确问题或错误码
+    let top_sol_score = solution_candidates.first().map(|(s, _)| *s).unwrap_or(0);
+    if solution_lines.is_empty() || top_sol_score < 5 {
+        return Vec::new();
+    }
+    if problem_lines.is_empty() && error_codes.is_empty() && root_cause_lines.is_empty() {
         return Vec::new();
     }
 
     let problem = if problem_lines.is_empty() {
-        "历史会话工程经验沉淀".into()
+        root_cause_lines
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "工程问题排查与优化".into())
     } else {
         problem_lines.join("；")
     };
-    let solution = if solution_lines.is_empty() {
-        "参见历史会话上下文与修改记录".into()
-    } else {
-        solution_lines.join("；")
-    };
+    let solution = solution_lines
+        .iter()
+        .map(|s| strip_prefix_label(s))
+        .collect::<Vec<_>>()
+        .join("；");
     let root_cause = (!root_cause_lines.is_empty()).then(|| root_cause_lines.join("；"));
+    let anti_pattern = anti_lines.into_iter().next().map(|s| truncate(&s, 220));
 
     let title = if !error_codes.is_empty() {
-        format!("会话提炼：{}（{}）", error_codes[0], truncate(&problem, 32))
+        format!("排障经验：{}（{}）", error_codes[0], truncate(&problem, 32))
     } else {
-        format!("会话提炼：{}", truncate(&problem, 44))
+        format!("工程经验：{}", truncate(&problem, 44))
     };
 
     let pool = if repo_id.is_some() {
@@ -404,10 +449,10 @@ fn extract_from_conversation(
             MemoryType::Experience
         }),
         title,
-        problem: truncate(&problem, 300),
-        root_cause: root_cause.map(|r| truncate(&r, 240)),
-        solution: truncate(&solution, 400),
-        anti_pattern: None,
+        problem: truncate(&problem, 320),
+        root_cause: root_cause.map(|r| truncate(&r, 280)),
+        solution: truncate(&solution, 520),
+        anti_pattern,
         applicability: Vec::new(),
         limitations: Vec::new(),
         tags: vec!["session-distilled".into()],
@@ -434,9 +479,163 @@ fn extract_from_conversation(
         target_memory_id: target,
         draft,
         fingerprints,
-        confidence: 0.78,
+        confidence: (0.65 + (top_sol_score.min(12) as f64) * 0.025).min(0.95),
         reason,
     }]
+}
+
+fn split_meaningful_chunks(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in s.split('\n') {
+        let t = part.trim().trim_start_matches(['-', '*', '•', '#']).trim();
+        if t.chars().count() >= 8 {
+            out.push(t.to_string());
+        }
+    }
+    if out.is_empty() && s.chars().count() >= 8 {
+        out.push(s.trim().to_string());
+    }
+    out
+}
+
+fn is_noise_or_chatter(s: &str) -> bool {
+    let t = s.trim();
+    if t.chars().count() < 8 {
+        return true;
+    }
+    let low = t.to_lowercase();
+    // 1. 寒暄、探活、图片识别、斜杠命令模板、过程性过渡语
+    let noise_prefixes = [
+        "你好", "您好", "收到", "好的", "明白", "理解", "当然", "我先", "让我", "现在让我",
+        "接下来我", "先看", "先查", "测试", "图片里有什么", "/[image", "[image ",
+        "let me ", "i'll ", "i will ", "now i have ", "now i'll ", "sorry, the current model",
+        "this model does not support", "propose a new change", "archive a completed change",
+        "implement tasks from", "reply with exactly", "repeat back the number",
+        "write exactly the text", "all artifacts done", "all artifacts created",
+        "task completed and reported", "specs synced", "delta spec",
+    ];
+    for p in noise_prefixes {
+        if low.starts_with(p) {
+            return true;
+        }
+    }
+    // 2. 纯表格分隔行或 Markdown 标题壳子
+    if t.starts_with("|---") || t.starts_with("| ---") {
+        return true;
+    }
+    // 3. 过程叙述占比高（只说"我去查/我先看/准备做"，没有实际结论）
+    if (low.contains("我先查看")
+        || low.contains("我先了解")
+        || low.contains("我先看")
+        || low.contains("let me first check")
+        || low.contains("i'll first check")
+        || low.contains("does not support image input")
+        || low.contains("reported to the caller"))
+        && !low.contains("修复")
+        && !low.contains("改用")
+        && !low.contains("改为")
+        && !low.contains("根因")
+    {
+        return true;
+    }
+    false
+}
+
+fn has_problem_signal(s: &str) -> bool {
+    let low = s.to_lowercase();
+    [
+        "问题", "报错", "失败", "超时", "异常", "优化", "修复", "排查", "为什么", "如何",
+        "迁移", "验证", "调优", "性能", "bug", "error", "exception", "failed", "crash",
+        "timeout", "not found", "泄漏", "冲突", "超限", "限制",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+fn has_root_cause_signal(s: &str) -> bool {
+    let low = s.to_lowercase();
+    [
+        "根因", "原因在于", "原因是", "因为", "由于", "导致", "会超", "会报", "方向相反",
+        "root cause", "because", "due to", "caused by", "shim", "上限", "限制",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+fn has_anti_pattern_signal(s: &str) -> bool {
+    let low = s.to_lowercase();
+    [
+        "必败", "避免", "禁止", "不要", "不可", "切忌", "假通过", "不要直接",
+        "anti-pattern", "avoid ", "never ", "do not ",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+/// 评估一条候选结论的工程信息密度（越高越有沉淀价值，尾段加权）。
+fn score_solution_signal(s: &str, pos: usize, total_lines: usize) -> i32 {
+    let low = s.to_lowercase();
+    let mut score = 0i32;
+
+    // 明确工程动作与结论词（强信号）
+    for k in [
+        "已修", "修复", "改用", "改为", "替换为", "新方案", "方案：", "解决方案", "解决：", "解法",
+        "通过", "确保", "释放", "门控", "自适应", "回退", "隔离", "自愈", "验证结果", "实测发现",
+        "完整验证", "优化后", "降幅", "导出为", "增益图", "fixed", "fix:", "solution:",
+        "switched to", "use `", "replace ", "avoid ",
+    ] {
+        if low.contains(k) {
+            score += 3;
+        }
+    }
+    // 技术实体信号（反引号代码、函数/文件名、数字指标）
+    if s.contains('`') {
+        score += 2;
+    }
+    if s.chars().any(|c| c.is_ascii_digit())
+        && (low.contains("ms")
+            || low.contains("kb")
+            || low.contains('%')
+            || low.contains("mse")
+            || low.contains("分")
+            || low.contains("处")
+            || low.contains("张")
+            || low.contains("s/"))
+    {
+        score += 2;
+    }
+    if has_root_cause_signal(s) {
+        score += 2;
+    }
+    // 尾段加权：真实结论大概率在会话后半段
+    if pos * 3 >= total_lines * 2 {
+        score += 3;
+    } else if pos * 2 >= total_lines {
+        score += 1;
+    }
+    // 长度适中加分，过短扣分
+    let len = s.chars().count();
+    if (30..=500).contains(&len) {
+        score += 1;
+    } else if len < 18 {
+        score -= 3;
+    }
+    score
+}
+
+fn dedup_take(sorted: &[(i32, String)], limit: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, item) in sorted {
+        let norm = item.trim();
+        if out.iter().any(|existing| existing == norm || existing.contains(norm) || norm.contains(existing.as_str())) {
+            continue;
+        }
+        out.push(norm.to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 fn clean_antigravity_user_input(raw: &str) -> String {
