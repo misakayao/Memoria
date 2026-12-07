@@ -617,10 +617,10 @@ export default function App() {
   ];
 
   return (
-    <div className="app">
+    <>
       <Toaster position="bottom-right" theme="dark" richColors closeButton />
-
-      {/* 左侧磨砂导航栏 */}
+      <div className="app">
+        {/* 左侧磨砂导航栏 */}
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-logo">
@@ -1474,7 +1474,8 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
-    </div>
+      </div>
+    </>
   );
 }
 
