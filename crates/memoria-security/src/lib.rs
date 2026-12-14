@@ -79,6 +79,12 @@ static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
             Some(1),
         ),
         r(
+            "ZH_PASSWORD",
+            Severity::Block,
+            r#"(?:密码|口令)(?:是|为|\s*[:：=]\s*)\s*([^\s,，。;；"']{4,})"#,
+            Some(1),
+        ),
+        r(
             "CONNECTION_STRING_CREDENTIAL",
             Severity::Block,
             r"(?i)\b[a-z][a-z0-9+.\-]*://[^\s:/@]+:([^\s@/]+)@",

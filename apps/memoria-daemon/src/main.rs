@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -356,6 +356,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/events", post(ingest_event))
         .route("/sessions", get(list_sessions))
         .route("/sessions/import", post(import_session_transcript))
+        .route(
+            "/sessions/import-export",
+            post(import_export_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/sessions/scan-local", post(scan_local_cli_sessions))
         .route("/sessions/{session_id}/distill", post(distill_existing_session))
         .route("/demo/seed", post(seed_demo_memories))
@@ -763,8 +767,12 @@ async fn scan_local_cli_sessions(
         if source == "all" || source == "codeagent" {
             roots.push(("CodeAgentCLI", home.join(".cac").join("projects"), false));
         }
-        if source == "all" || source == "codex" {
-            roots.push(("Codex CLI", home.join(".codex").join("sessions"), false));
+        if source == "all" || source == "codex" || source == "chatgpt" {
+            // 若存在 state_5.sqlite + thread_history_1.sqlite，优先走完整 SQLite 扫描（覆盖全部 .jsonl.zst 与桌面端 ChatGPT/Codex 对话）
+            let codex_dir = home.join(".codex");
+            if !codex_dir.join("state_5.sqlite").is_file() {
+                roots.push(("Codex CLI", codex_dir.join("sessions"), false));
+            }
         }
         if source == "all" || source == "antigravity" {
             roots.push(("Antigravity", home.join(".gemini").join("antigravity").join("brain"), true));
@@ -799,7 +807,7 @@ async fn scan_local_cli_sessions(
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| format!("scan-{}", &new_id()[..8]))
                 };
-                let (events, proposals) = distill_transcript_with_optional_llm(
+                let (events, mut proposals) = distill_transcript_with_optional_llm(
                     &content,
                     &st2.user_id,
                     &sid,
@@ -807,6 +815,9 @@ async fn scan_local_cli_sessions(
                     &existing,
                     active_llm.as_ref(),
                 );
+                for p in &mut proposals {
+                    sanitize_draft(&mut p.draft);
+                }
                 if req.commit {
                     for ev in &events {
                         let _ = st2.store.insert_event(ev);
@@ -870,6 +881,7 @@ async fn scan_local_cli_sessions(
                             .iter()
                             .any(|t| t == "atomic" || t == "llm-distilled");
                     for p in &mut proposals {
+                        sanitize_draft(&mut p.draft);
                         if single_non_atomic && !title.is_empty() && !title.starts_with("测试") {
                             p.draft.title = format!("OpenCode · {}", title);
                         }
@@ -904,6 +916,75 @@ async fn scan_local_cli_sessions(
                             "sessionId": sid,
                             "title": title,
                             "directory": dir,
+                            "proposal": p,
+                        }));
+                    }
+                }
+            }
+        }
+        // 6) ChatGPT / Codex 桌面端统一 SQLite (~/.codex/state_5.sqlite + thread_history_1.sqlite)
+        if source == "all" || source == "codex" || source == "chatgpt" {
+            let codex_dir = home.join(".codex");
+            if codex_dir.join("state_5.sqlite").is_file()
+                && codex_dir.join("thread_history_1.sqlite").is_file()
+            {
+                let codex_threads = read_codex_sqlite_threads(&codex_dir, 40);
+                for (tid, title, cwd, transcript) in codex_threads {
+                    scanned_files += 1;
+                    let inferred_repo = req.repo_id.clone().or_else(|| infer_repo_from_cwd(&cwd));
+                    let (events, mut proposals) = distill_transcript_with_optional_llm(
+                        &transcript,
+                        &st2.user_id,
+                        &tid,
+                        inferred_repo.as_deref(),
+                        &existing,
+                        active_llm.as_ref(),
+                    );
+                    let single_non_atomic = proposals.len() == 1
+                        && !proposals[0]
+                            .draft
+                            .tags
+                            .iter()
+                            .any(|t| t == "atomic" || t == "llm-distilled");
+                    let clean_title = title.lines().next().unwrap_or("").trim();
+                    for p in &mut proposals {
+                        sanitize_draft(&mut p.draft);
+                        if single_non_atomic && clean_title.chars().count() >= 6 {
+                            let short: String = clean_title.chars().take(42).collect();
+                            let (san_t, _) = sanitize(&short);
+                            p.draft.title = format!("ChatGPT/Codex · {san_t}");
+                        }
+                        if !p.draft.tags.iter().any(|t| t == "codex") {
+                            p.draft.tags.push("codex".into());
+                        }
+                    }
+                    if req.commit {
+                        for ev in &events {
+                            let _ = st2.store.insert_event(ev);
+                        }
+                        for p in &proposals {
+                            if p.operation == DistillOp::Add {
+                                if let Ok(unit) = p.draft.clone().into_unit(&st2.user_id) {
+                                    if st2.store.find_by_content_hash(&st2.user_id, &unit.content_hash)?.is_none() {
+                                        st2.store.upsert_memory(&unit)?;
+                                        for rel in detect_near_conflicts(&unit, &existing) {
+                                            let _ = st2.store.add_relation(&rel);
+                                        }
+                                        maybe_index_vector(&st2, &unit);
+                                        created_all.push(unit);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = st2.store.mark_session_distilled(&tid);
+                    }
+                    for p in proposals {
+                        proposals_all.push(json!({
+                            "source": "ChatGPT / Codex",
+                            "file": format!("codex/state_5.sqlite#{}", &tid[..tid.len().min(8)]),
+                            "sessionId": tid,
+                            "title": clean_title,
+                            "directory": cwd,
                             "proposal": p,
                         }));
                     }
@@ -2003,11 +2084,16 @@ async fn get_tools_status(State(st): State<Arc<AppState>>) -> Result<impl IntoRe
         let oc_cfg = home.join(".config").join("opencode").join("opencode.json");
         let oc_installed = oc_dir.is_dir() || oc_cfg.parent().map(|p| p.is_dir()).unwrap_or(false);
         let oc_connected = file_contains_memoria(&oc_cfg);
+        let oc_count = count_sqlite_rows(&oc_dir.join("opencode.db"), "SELECT COUNT(*) FROM session WHERE parent_id IS NULL");
 
         let codex_dir = home.join(".codex");
         let codex_cfg = codex_dir.join("config.toml");
         let codex_installed = codex_dir.is_dir();
         let codex_connected = file_contains_memoria(&codex_cfg);
+        let codex_count = count_sqlite_rows(
+            &codex_dir.join("state_5.sqlite"),
+            "SELECT COUNT(*) FROM threads WHERE id NOT IN (SELECT child_thread_id FROM thread_spawn_edges)",
+        );
 
         let claude_dir = home.join(".claude");
         let claude_cfg = claude_dir.join("settings.json");
@@ -2036,16 +2122,16 @@ async fn get_tools_status(State(st): State<Arc<AppState>>) -> Result<impl IntoRe
                 "installed": oc_installed,
                 "connected": oc_connected,
                 "configPath": oc_cfg.display().to_string(),
-                "mode": "MCP 共享记忆 + SQLite 历史扫描",
+                "mode": if oc_count > 0 { format!("MCP 共享记忆 · 已发现 {oc_count} 个本地会话") } else { "MCP 共享记忆 + SQLite 历史扫描".into() },
                 "canAutoConnect": true,
             }),
             json!({
                 "id": "codex",
-                "name": "Codex CLI",
+                "name": "ChatGPT / Codex 桌面端",
                 "installed": codex_installed,
                 "connected": codex_connected,
                 "configPath": codex_cfg.display().to_string(),
-                "mode": "MCP 共享记忆 + JSONL 历史扫描",
+                "mode": if codex_count > 0 { format!("MCP 共享记忆 · 已发现 {codex_count} 个本地对话") } else { "MCP 共享记忆 + SQLite 历史扫描".into() },
                 "canAutoConnect": true,
             }),
             json!({
@@ -2318,4 +2404,427 @@ async fn export_agents_md(
     .map_err(ApiError::internal)?
     .map_err(ApiError::internal)?;
     Ok(Json(out))
+}
+
+/// 强制对提取出的候选记忆执行本地 DLP 脱敏，防止对话中的明文密码/API Key/私钥落库。
+fn sanitize_draft(draft: &mut MemoryDraft) {
+    draft.title = sanitize(&draft.title).0;
+    draft.problem = sanitize(&draft.problem).0;
+    draft.solution = sanitize(&draft.solution).0;
+    if let Some(rc) = draft.root_cause.take() {
+        draft.root_cause = Some(sanitize(&rc).0);
+    }
+    if let Some(ap) = draft.anti_pattern.take() {
+        draft.anti_pattern = Some(sanitize(&ap).0);
+    }
+}
+
+/// 从本地路径提取规范的项目名（剥离 Windows `\\?\` 前缀，忽略 `Documents\Codex\...\new-chat` 等临时目录）。
+fn infer_repo_from_cwd(raw_cwd: &str) -> Option<String> {
+    let clean = raw_cwd
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches(['\\', '/']);
+    let low = clean.to_lowercase();
+    if clean.is_empty()
+        || low.contains(r"\documents\codex\")
+        || low.contains(r"\documents\chatgpt\")
+        || low.contains(r"\downloads\")
+    {
+        return None;
+    }
+    let name = std::path::Path::new(clean)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "new-chat")?;
+    Some(name.to_string())
+}
+
+fn count_sqlite_rows(db_path: &std::path::Path, sql: &str) -> i64 {
+    if !db_path.is_file() {
+        return 0;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    rusqlite::Connection::open_with_flags(db_path, flags)
+        .ok()
+        .and_then(|c| c.query_row(sql, [], |r| r.get::<_, i64>(0)).ok())
+        .unwrap_or(0)
+}
+
+/// 只读扫描 ChatGPT / Codex 桌面端统一 SQLite 数据库：
+/// `~/.codex/state_5.sqlite`（顶层线程元数据） + `~/.codex/thread_history_1.sqlite`（消息内容）。
+fn read_codex_sqlite_threads(
+    codex_dir: &std::path::Path,
+    limit: usize,
+) -> Vec<(String, String, String, String)> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(st_conn) = rusqlite::Connection::open_with_flags(codex_dir.join("state_5.sqlite"), flags)
+    else {
+        return Vec::new();
+    };
+    let Ok(th_conn) =
+        rusqlite::Connection::open_with_flags(codex_dir.join("thread_history_1.sqlite"), flags)
+    else {
+        return Vec::new();
+    };
+
+    let Ok(mut t_stmt) = st_conn.prepare(
+        "SELECT id, title, cwd FROM threads
+         WHERE id NOT IN (SELECT child_thread_id FROM thread_spawn_edges)
+         ORDER BY updated_at DESC
+         LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    let threads: Vec<(String, String, String)> = t_stmt
+        .query_map([limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, String>(2).unwrap_or_default(),
+            ))
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+
+    let Ok(mut head_stmt) = th_conn.prepare(
+        "SELECT item_type, item_json FROM thread_items
+         WHERE thread_id = ?1 AND item_type IN ('userMessage', 'agentMessage')
+         ORDER BY created_at_ms ASC
+         LIMIT 15",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut tail_stmt) = th_conn.prepare(
+        "SELECT item_type, item_json FROM thread_items
+         WHERE thread_id = ?1 AND item_type IN ('userMessage', 'agentMessage')
+         ORDER BY created_at_ms DESC
+         LIMIT 35",
+    ) else {
+        return Vec::new();
+    };
+
+    let parse_item = |itype: &str, ijson: &str| -> Option<String> {
+        let v = serde_json::from_str::<serde_json::Value>(ijson).ok()?;
+        if itype == "userMessage" {
+            let txt = v
+                .get("content")
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .or_else(|| v.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                .unwrap_or_default();
+            let t = txt.trim();
+            if t.chars().count() < 6 {
+                return None;
+            }
+            let snippet: String = t.chars().take(1200).collect();
+            Some(format!("User: {snippet}"))
+        } else if itype == "agentMessage" {
+            let t = v.get("text").and_then(|t| t.as_str())?.trim();
+            if t.chars().count() < 12 {
+                return None;
+            }
+            let snippet: String = t.chars().take(1600).collect();
+            Some(format!("Assistant: {snippet}"))
+        } else {
+            None
+        }
+    };
+
+    let mut out = Vec::new();
+    for (tid, title, cwd) in threads {
+        let mut turns = Vec::new();
+        if let Ok(rows) = head_stmt.query_map([&tid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (it, ij) in rows.flatten() {
+                if let Some(t) = parse_item(&it, &ij) {
+                    if !turns.contains(&t) {
+                        turns.push(t);
+                    }
+                }
+            }
+        }
+        let mut tail_turns = Vec::new();
+        if let Ok(rows) = tail_stmt.query_map([&tid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (it, ij) in rows.flatten() {
+                if let Some(t) = parse_item(&it, &ij) {
+                    tail_turns.push(t);
+                }
+            }
+        }
+        tail_turns.reverse();
+        for t in tail_turns {
+            if !turns.contains(&t) {
+                turns.push(t);
+            }
+        }
+        if turns.len() >= 2 {
+            out.push((tid, title, cwd, turns.join("\n")));
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportExportReq {
+    filename: Option<String>,
+    content: String,
+    #[serde(default)]
+    commit: bool,
+    #[serde(default = "default_export_limit")]
+    max_conversations: usize,
+}
+
+fn default_export_limit() -> usize {
+    40
+}
+
+/// 批量导入云端导出文件：支持 ChatGPT `conversations.json`、Claude.ai `conversations.json`、
+/// Google Takeout Gemini `MyActivity.json` 以及任意 `.jsonl` / `.md`。
+async fn import_export_file(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ImportExportReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    if req.content.trim().is_empty() {
+        return Err(ApiError::bad("导入文件内容不能为空"));
+    }
+    let st2 = st.clone();
+    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let existing = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
+        let active_llm = load_active_llm_config(&st2.store);
+        let limit = req.max_conversations.clamp(1, 100);
+        let conversations = parse_cloud_export(&req.content, limit);
+        let source_label = req
+            .filename
+            .as_deref()
+            .map(|f| {
+                let low = f.to_lowercase();
+                if low.contains("gemini") || low.contains("myactivity") {
+                    "Gemini 导出"
+                } else if low.contains("claude") {
+                    "Claude 导出"
+                } else {
+                    "ChatGPT / 云端导出"
+                }
+            })
+            .unwrap_or("云端导出");
+
+        let mut proposals_all = Vec::new();
+        let mut created_all = Vec::new();
+        let scanned = conversations.len();
+
+        for (sid, title, transcript) in conversations {
+            let (events, mut proposals) = distill_transcript_with_optional_llm(
+                &transcript,
+                &st2.user_id,
+                &sid,
+                None,
+                &existing,
+                active_llm.as_ref(),
+            );
+            let is_single = proposals.len() == 1;
+            for p in &mut proposals {
+                sanitize_draft(&mut p.draft);
+                if is_single
+                    && !title.is_empty()
+                    && !p.draft.tags.iter().any(|t| t == "atomic" || t == "llm-distilled")
+                {
+                    let (stitle, _) = sanitize(&title);
+                    p.draft.title = format!("{source_label} · {}", stitle.chars().take(42).collect::<String>());
+                }
+            }
+            if req.commit {
+                for ev in &events {
+                    let _ = st2.store.insert_event(ev);
+                }
+                for p in &proposals {
+                    if p.operation == DistillOp::Add {
+                        if let Ok(unit) = p.draft.clone().into_unit(&st2.user_id) {
+                            if st2.store.find_by_content_hash(&st2.user_id, &unit.content_hash)?.is_none() {
+                                st2.store.upsert_memory(&unit)?;
+                                maybe_index_vector(&st2, &unit);
+                                created_all.push(unit);
+                            }
+                        }
+                    }
+                }
+            }
+            for p in proposals {
+                proposals_all.push(json!({
+                    "source": source_label,
+                    "sessionId": sid,
+                    "title": title,
+                    "proposal": p,
+                }));
+            }
+        }
+        Ok(json!({
+            "scannedConversations": scanned,
+            "proposalCount": proposals_all.len(),
+            "createdCount": created_all.len(),
+            "proposals": proposals_all,
+            "createdMemories": created_all,
+        }))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(out))
+}
+
+/// 解析 ChatGPT `conversations.json` / Claude.ai `conversations.json` / Google Takeout Gemini `MyActivity.json`。
+fn parse_cloud_export(raw: &str, limit: usize) -> Vec<(String, String, String)> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        // 非 JSON 数组，按单段文本/JSONL 处理
+        return vec![(
+            format!("export-{}", &new_id()[..8]),
+            String::new(),
+            raw.to_string(),
+        )];
+    };
+    let Some(arr) = val.as_array() else {
+        return vec![(
+            format!("export-{}", &new_id()[..8]),
+            String::new(),
+            raw.to_string(),
+        )];
+    };
+
+    let mut out = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        if out.len() >= limit {
+            break;
+        }
+        // 1) ChatGPT conversations.json: { title, mapping: { id: { message: { author: {role}, content: {parts: [...]} } } } }
+        if let Some(mapping) = item.get("mapping").and_then(|m| m.as_object()) {
+            let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let sid = item
+                .get("id")
+                .and_then(|t| t.as_str())
+                .map(|s| format!("cgpt-{}", &s[..s.len().min(10)]))
+                .unwrap_or_else(|| format!("cgpt-{idx}"));
+            let mut msgs: Vec<(f64, String, String)> = Vec::new();
+            for node in mapping.values() {
+                let Some(msg) = node.get("message") else { continue };
+                let role = msg.pointer("/author/role").and_then(|r| r.as_str()).unwrap_or("");
+                if role != "user" && role != "assistant" {
+                    continue;
+                }
+                let text = msg
+                    .pointer("/content/parts")
+                    .and_then(|p| p.as_array())
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let t = text.trim();
+                if t.chars().count() < 6 {
+                    continue;
+                }
+                let ts = msg.get("create_time").and_then(|c| c.as_f64()).unwrap_or(0.0);
+                msgs.push((ts, role.to_string(), t.chars().take(1500).collect()));
+            }
+            msgs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            if msgs.len() >= 2 {
+                let turns: Vec<String> = msgs
+                    .into_iter()
+                    .map(|(_, role, txt)| {
+                        if role == "user" {
+                            format!("User: {txt}")
+                        } else {
+                            format!("Assistant: {txt}")
+                        }
+                    })
+                    .collect();
+                out.push((sid, title, turns.join("\n")));
+            }
+            continue;
+        }
+
+        // 2) Claude.ai conversations.json: { uuid, name, chat_messages: [{ sender, text }] }
+        if let Some(chat_msgs) = item.get("chat_messages").and_then(|m| m.as_array()) {
+            let title = item.get("name").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let sid = item
+                .get("uuid")
+                .and_then(|t| t.as_str())
+                .map(|s| format!("claude-{}", &s[..s.len().min(10)]))
+                .unwrap_or_else(|| format!("claude-{idx}"));
+            let mut turns = Vec::new();
+            for m in chat_msgs {
+                let sender = m.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+                let txt = m.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
+                if txt.chars().count() < 6 {
+                    continue;
+                }
+                let sn: String = txt.chars().take(1500).collect();
+                if sender == "human" {
+                    turns.push(format!("User: {sn}"));
+                } else if sender == "assistant" {
+                    turns.push(format!("Assistant: {sn}"));
+                }
+            }
+            if turns.len() >= 2 {
+                out.push((sid, title, turns.join("\n")));
+            }
+            continue;
+        }
+
+        // 3) Google Takeout Gemini MyActivity.json: { title: "Prompted ...", safeHtmlItem: [{html: "..."}] }
+        if let Some(title) = item.get("title").and_then(|t| t.as_str()) {
+            if let Some(prompt) = title.strip_prefix("Prompted ") {
+                let ans = item
+                    .get("safeHtmlItem")
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.get("html"))
+                    .and_then(|h| h.as_str())
+                    .unwrap_or("");
+                if !ans.is_empty() {
+                    let plain_ans = strip_simple_html(ans);
+                    let sid = format!("gemini-{idx}");
+                    let short_t: String = prompt.chars().take(40).collect();
+                    out.push((
+                        sid,
+                        short_t,
+                        format!("User: {}\nAssistant: {}", prompt.chars().take(1000).collect::<String>(), plain_ans.chars().take(1800).collect::<String>()),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_simple_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }

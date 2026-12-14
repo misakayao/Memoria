@@ -346,11 +346,36 @@ fn extract_text_from_json_entry(v: &Value) -> String {
 }
 
 /// 识别整段会话是否属于无长期工程复用价值的非工程内容：
-/// - 迭代周报 / 进度播报（如“第38次迭代已上线”“网页和APK同步更新”）
-/// - 人为注错测试（如“被注入了一个伪造的函数体”“植入一个类型错误来测试修复循环”）
-/// - 非工程类个人修图对话（如“佳能 CR2”“哈苏风格”“裙摆的暗部”）
+/// 仅在会话前 2 轮用户诉求或短会话（< 25 行有效对话）里命中时才拦截，避免长工程对话里引用反例被误伤。
 fn is_non_reusable_session(text: &str) -> bool {
-    let low = text.to_lowercase();
+    let user_head: String = text
+        .lines()
+        .filter(|l| l.trim_start().to_lowercase().starts_with("user:"))
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    let check_scope = if user_head.len() >= 16 {
+        user_head
+    } else {
+        text.chars().take(1500).collect::<String>().to_lowercase()
+    };
+
+    // 长研发会话（含 cargo/git/代码文件路径）绝不当成修图或周报拦截
+    let turn_count = text
+        .lines()
+        .filter(|l| {
+            let low = l.trim_start().to_lowercase();
+            low.starts_with("user:") || low.starts_with("assistant:")
+        })
+        .count();
+    let is_deep_coding = turn_count >= 18
+        && (text.contains("cargo ") || text.contains(".rs") || text.contains(".tsx") || text.contains(".py"));
+    if is_deep_coding {
+        return false;
+    }
+
+    let full_low = text.to_lowercase();
     let status_hits = [
         "次迭代已完成",
         "网页和apk同步更新",
@@ -360,7 +385,7 @@ fn is_non_reusable_session(text: &str) -> bool {
         "完整副本回滚验证均通过",
     ]
     .iter()
-    .filter(|k| low.contains(*k))
+    .filter(|k| full_low.contains(*k))
     .count();
     if status_hits >= 2 {
         return true;
@@ -376,17 +401,17 @@ fn is_non_reusable_session(text: &str) -> bool {
         "图片显示的是一个",
         "桌面截图",
         "图片里有什么",
+        "色彩影调优化",
     ]
     .iter()
-    .filter(|k| low.contains(*k))
+    .filter(|k| check_scope.contains(*k) || full_low.contains(*k))
     .count();
     if photo_hits >= 2 {
         return true;
     }
 
-    // 仅测试人为植入假错误的 smoke test 会话
-    if (low.contains("被注入了一个伪造的函数体") || low.contains("undefined_thing("))
-        && !low.contains("致命 bug")
+    if (full_low.contains("被注入了一个伪造的函数体") || full_low.contains("undefined_thing("))
+        && !full_low.contains("致命 bug")
     {
         return true;
     }

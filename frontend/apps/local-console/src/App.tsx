@@ -238,6 +238,7 @@ function ConsoleShell({
   const [selectedInboxUid, setSelectedInboxUid] = useState<string | null>(null);
   const [scanMeta, setScanMeta] = useState<{ scanned: number; found: number } | null>(null);
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
+  const [importingFile, setImportingFile] = useState(false);
   const [retroName, setRetroName] = useState('');
   const [retroRepo, setRetroRepo] = useState('');
   const [retroContent, setRetroContent] = useState('');
@@ -466,6 +467,47 @@ function ConsoleShell({
       message.error(e.message);
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleUploadExportFile = async (file: File) => {
+    try {
+      setImportingFile(true);
+      const content = await file.text();
+      const res = await api<any>('/sessions/import-export', {
+        method: 'POST',
+        body: JSON.stringify({ filename: file.name, content, commit: false, maxConversations: 50 }),
+      });
+      const items: InboxItem[] = (res.proposals || [])
+        .filter((x: any) => x.proposal?.operation !== 'NOOP')
+        .map((x: any, idx: number) => {
+          const d = x.proposal?.draft || {};
+          return {
+            uid: `exp-${x.sessionId}-${idx}-${Date.now()}`,
+            source: x.source || file.name,
+            sessionId: x.sessionId || '',
+            operation: x.proposal?.operation || 'ADD',
+            title: d.title || '导出提炼经验',
+            repoId: d.repoId || '',
+            memoryType: d.memoryType || 'EXPERIENCE',
+            problem: d.problem || '',
+            rootCause: d.rootCause || '',
+            solution: d.solution || '',
+            antiPattern: d.antiPattern || '',
+            errorCodes: d.errorCodes || [],
+          };
+        });
+      if (items.length === 0) {
+        message.info(`已扫描 ${res.scannedConversations} 段导出对话，未发现新的高价值工程记忆`);
+      } else {
+        setInbox((prev) => [...items, ...prev]);
+        setSelectedInboxUid(items[0].uid);
+        message.success(`从 ${file.name} 扫描 ${res.scannedConversations} 段对话，提炼出 ${items.length} 条待审记忆`);
+      }
+    } catch (e: any) {
+      message.error(`导入失败：${e.message}`);
+    } finally {
+      setImportingFile(false);
     }
   };
 
@@ -1125,7 +1167,7 @@ function ConsoleShell({
                       options={[
                         { value: 'all', label: '全部本机工具' },
                         { value: 'opencode', label: '仅 OpenCode' },
-                        { value: 'codex', label: '仅 Codex CLI' },
+                        { value: 'codex', label: '仅 ChatGPT / Codex 桌面端' },
                         { value: 'claude', label: '仅 Claude Code' },
                         { value: 'codeagent', label: '仅 CodeAgentCLI' },
                         { value: 'antigravity', label: '仅 Antigravity' },
@@ -1134,6 +1176,28 @@ function ConsoleShell({
                     <Button type="primary" icon={<Sparkles size={14} />} loading={scanning} onClick={scanIntoInbox}>
                       扫描到收件箱
                     </Button>
+                    <label style={{ display: 'inline-block' }}>
+                      <input
+                        type="file"
+                        accept=".json,.jsonl,.md,.txt"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) handleUploadExportFile(f);
+                          e.target.value = '';
+                        }}
+                      />
+                      <Button
+                        icon={<Download size={14} style={{ transform: 'rotate(180deg)' }} />}
+                        loading={importingFile}
+                        onClick={(e) => {
+                          const input = (e.currentTarget.parentElement as HTMLElement)?.querySelector('input[type="file"]') as HTMLInputElement | null;
+                          input?.click();
+                        }}
+                      >
+                        导入 ChatGPT / Gemini 导出包
+                      </Button>
+                    </label>
                     <Button icon={<Plus size={14} />} onClick={() => setPasteModalOpen(true)}>
                       粘贴对话提炼
                     </Button>
