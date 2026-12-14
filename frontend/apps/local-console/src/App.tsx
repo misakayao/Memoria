@@ -1,6 +1,37 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
-import { Toaster, toast } from 'sonner';
+import {
+  Alert,
+  App as AntApp,
+  Avatar,
+  Badge,
+  Button,
+  Card,
+  Col,
+  Collapse,
+  ConfigProvider,
+  Divider,
+  Drawer,
+  Empty,
+  Input,
+  InputNumber,
+  Layout,
+  Menu,
+  Modal,
+  Popconfirm,
+  Row,
+  Segmented,
+  Select,
+  Space,
+  Statistic,
+  Switch,
+  Tabs,
+  Tag,
+  Timeline,
+  Tooltip,
+  Typography,
+  theme as antdTheme,
+} from 'antd';
+import zhCN from 'antd/locale/zh_CN';
 import {
   Activity,
   ArrowRight,
@@ -8,9 +39,6 @@ import {
   Bot,
   Brain,
   Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Copy,
   Cpu,
   Database,
@@ -19,7 +47,6 @@ import {
   FileText,
   FolderGit2,
   Inbox,
-  Loader2,
   Moon,
   Pencil,
   Plug,
@@ -39,8 +66,10 @@ import {
 } from 'lucide-react';
 import { api, bootstrapToken, setStoredToken } from './api';
 
-type Tab = 'tools' | 'inbox' | 'memories' | 'settings';
-type SettingsSubTab = 'llm' | 'model' | 'share' | 'privacy';
+const { Sider, Header, Content } = Layout;
+const { Title, Text } = Typography;
+
+type Tab = 'memories' | 'inbox' | 'tools' | 'settings';
 
 interface Memory {
   id: string;
@@ -77,13 +106,13 @@ interface InboxItem {
   editing?: boolean;
 }
 
-const TYPE_LABEL: Record<string, string> = {
-  EXPERIENCE: '经验',
-  TROUBLESHOOTING: '排障',
-  CONSTRAINT: '规范',
-  CONVENTION: '约定',
-  PREFERENCE: '偏好',
-  WORKFLOW: '流程',
+const TYPE_META: Record<string, { label: string; color: string }> = {
+  EXPERIENCE: { label: '经验', color: 'green' },
+  TROUBLESHOOTING: { label: '排障', color: 'orange' },
+  CONSTRAINT: { label: '规范', color: 'red' },
+  CONVENTION: { label: '约定', color: 'cyan' },
+  PREFERENCE: { label: '偏好', color: 'purple' },
+  WORKFLOW: { label: '流程', color: 'blue' },
 };
 
 const TRUST_LABEL: Record<string, string> = {
@@ -92,16 +121,15 @@ const TRUST_LABEL: Record<string, string> = {
   UNVERIFIED: '待确认',
 };
 
-const TOOL_BRAND: Record<string, { abbr: string; bg: string; fg: string }> = {
-  opencode: { abbr: 'OC', bg: 'rgba(16,185,129,0.16)', fg: '#34d399' },
-  codex: { abbr: 'CX', bg: 'rgba(59,130,246,0.16)', fg: '#60a5fa' },
-  claude: { abbr: 'CC', bg: 'rgba(245,158,11,0.16)', fg: '#fbbf24' },
-  codeagent: { abbr: 'CA', bg: 'rgba(139,92,246,0.18)', fg: '#a78bfa' },
-  gemini: { abbr: 'GM', bg: 'rgba(14,165,233,0.16)', fg: '#38bdf8' },
-  cursor: { abbr: 'CR', bg: 'rgba(236,72,153,0.16)', fg: '#f472b6' },
+const TOOL_BRAND: Record<string, { abbr: string; bg: string; color: string }> = {
+  opencode: { abbr: 'OC', bg: '#10b981', color: '#fff' },
+  codex: { abbr: 'CX', bg: '#3b82f6', color: '#fff' },
+  claude: { abbr: 'CC', bg: '#f59e0b', color: '#fff' },
+  codeagent: { abbr: 'CA', bg: '#7c5cff', color: '#fff' },
+  gemini: { abbr: 'GM', bg: '#0ea5e9', color: '#fff' },
+  cursor: { abbr: 'CR', bg: '#ec4899', color: '#fff' },
 };
 
-/** 轻量行内 Markdown 渲染：把 `code` 和 **bold** 渲染成精致样式，告别裸露星号/反引号 */
 function RichText({ text }: { text: string }) {
   if (!text) return null;
   const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
@@ -125,51 +153,110 @@ function RichText({ text }: { text: string }) {
 }
 
 export default function App() {
+  const [mode, setMode] = useState<'dark' | 'light'>(() =>
+    localStorage.getItem('memoria_theme') === 'light' ? 'light' : 'dark'
+  );
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', mode);
+    localStorage.setItem('memoria_theme', mode);
+  }, [mode]);
+
+  const isDark = mode === 'dark';
+
+  return (
+    <ConfigProvider
+      locale={zhCN}
+      theme={{
+        algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
+        token: {
+          colorPrimary: '#6c5ce7',
+          colorInfo: '#3b82f6',
+          borderRadius: 10,
+          colorBgLayout: isDark ? '#0b0e14' : '#f4f6fa',
+          colorBgContainer: isDark ? '#121621' : '#ffffff',
+          colorBgElevated: isDark ? '#171c2a' : '#ffffff',
+          colorBorderSecondary: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)',
+          fontFamily:
+            '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+        },
+        components: {
+          Layout: {
+            siderBg: isDark ? '#0f131d' : '#ffffff',
+            headerBg: isDark ? 'rgba(15, 19, 29, 0.88)' : 'rgba(255, 255, 255, 0.9)',
+          },
+          Menu: {
+            itemBg: 'transparent',
+            subMenuItemBg: 'transparent',
+            itemSelectedBg: isDark ? 'rgba(108, 92, 231, 0.2)' : 'rgba(108, 92, 231, 0.1)',
+            itemSelectedColor: isDark ? '#c4b5fd' : '#6c5ce7',
+            itemBorderRadius: 10,
+            itemMarginInline: 10,
+            itemHeight: 42,
+          },
+          Card: {
+            borderRadiusLG: 14,
+          },
+        },
+      }}
+    >
+      <AntApp>
+        <ConsoleShell mode={mode} setMode={setMode} />
+      </AntApp>
+    </ConfigProvider>
+  );
+}
+
+function ConsoleShell({
+  mode,
+  setMode,
+}: {
+  mode: 'dark' | 'light';
+  setMode: React.Dispatch<React.SetStateAction<'dark' | 'light'>>;
+}) {
+  const { message } = AntApp.useApp();
+  const isDark = mode === 'dark';
+
   const [token, setToken] = useState(bootstrapToken());
   const [tokenInput, setTokenInput] = useState(token);
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    const saved = localStorage.getItem('memoria_theme');
-    return saved === 'light' ? 'light' : 'dark';
-  });
   const [tab, setTab] = useState<Tab>('memories');
-  const [settingsSub, setSettingsSub] = useState<SettingsSubTab>('llm');
+  const [settingsTab, setSettingsTab] = useState('llm');
   const [error, setError] = useState<string | null>(null);
 
   const [dashboard, setDashboard] = useState<any>(null);
   const [memories, setMemories] = useState<Memory[]>([]);
 
-  // 1. 工具接入与动态
+  // 1. 工具与动态
   const [toolsData, setToolsData] = useState<{ proxyUrl: string; tools: any[] } | null>(null);
   const [activity, setActivity] = useState<{ recentMemories: any[]; recentSessions: any[] } | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
 
-  // 2. 待审收件箱（Triage 双栏）
+  // 2. 收件箱
   const [scanSource, setScanSource] = useState('all');
   const [scanning, setScanning] = useState(false);
   const [inbox, setInbox] = useState<InboxItem[]>([]);
   const [selectedInboxUid, setSelectedInboxUid] = useState<string | null>(null);
   const [scanMeta, setScanMeta] = useState<{ scanned: number; found: number } | null>(null);
-  const [showPasteBox, setShowPasteBox] = useState(false);
+  const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [retroName, setRetroName] = useState('');
   const [retroRepo, setRetroRepo] = useState('');
   const [retroContent, setRetroContent] = useState('');
 
-  // 3. 记忆库 + 右侧滑出式大抽屉
+  // 3. 记忆库 + 新建弹窗 + 详情抽屉
   const [filterQ, setFilterQ] = useState('');
   const [selectedRepo, setSelectedRepo] = useState<string>('ALL');
   const [selectedType, setSelectedType] = useState<string>('ALL');
-  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
   const [title, setTitle] = useState('');
   const [repoId, setRepoId] = useState('');
   const [memoryType, setMemoryType] = useState('EXPERIENCE');
   const [problem, setProblem] = useState('');
   const [solution, setSolution] = useState('');
   const [errorCodes, setErrorCodes] = useState('');
-  const [techStack, setTechStack] = useState('');
 
   const [drawerMemId, setDrawerMemId] = useState<string | null>(null);
   const [drawerData, setDrawerData] = useState<any>(null);
-  const [drawerEditMode, setDrawerEditMode] = useState(false);
+  const [drawerTab, setDrawerTab] = useState('read');
   const [editTitle, setEditTitle] = useState('');
   const [editProblem, setEditProblem] = useState('');
   const [editRootCause, setEditRootCause] = useState('');
@@ -178,6 +265,7 @@ export default function App() {
   const [evType, setEvType] = useState('CI');
   const [evSourceId, setEvSourceId] = useState('');
   const [evSummary, setEvSummary] = useState('');
+
   const [exportPreview, setExportPreview] = useState<{ title: string; filename: string; markdown: string } | null>(null);
 
   // 4. 设置
@@ -202,15 +290,9 @@ export default function App() {
   const [promPreview, setPromPreview] = useState<any>(null);
   const [promotions, setPromotions] = useState<any[]>([]);
 
-  const [showDiag, setShowDiag] = useState(false);
   const [diagQuery, setDiagQuery] = useState('');
   const [diagRepo, setDiagRepo] = useState('');
   const [diagResult, setDiagResult] = useState<any>(null);
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('memoria_theme', theme);
-  }, [theme]);
 
   const loadMemories = async (qOverride?: string) => {
     try {
@@ -288,10 +370,10 @@ export default function App() {
   useEffect(() => {
     if (!token) return;
     if (tab === 'tools') loadToolsAndActivity();
-    if (tab === 'settings' && settingsSub === 'llm') loadLlmConfig();
-    if (tab === 'settings' && settingsSub === 'model') loadEmbedding();
-    if (tab === 'settings' && settingsSub === 'share') loadPromotions();
-  }, [tab, settingsSub, token]);
+    if (tab === 'settings' && settingsTab === 'llm') loadLlmConfig();
+    if (tab === 'settings' && settingsTab === 'model') loadEmbedding();
+    if (tab === 'settings' && settingsTab === 'share') loadPromotions();
+  }, [tab, settingsTab, token]);
 
   const repoGroups = useMemo(() => {
     const map = new Map<string, number>();
@@ -328,12 +410,6 @@ export default function App() {
     [inbox, selectedInboxUid]
   );
 
-  const handleSaveToken = () => {
-    setStoredToken(tokenInput);
-    setToken(tokenInput.trim());
-    toast.success('已连接到本地知微 Daemon');
-  };
-
   const handleConnectTool = async (toolId: string, toolName: string) => {
     try {
       setConnectingId(toolId);
@@ -341,10 +417,10 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({ toolId }),
       });
-      toast.success(`${toolName} 接入成功`, { description: `${res.message}（重启该工具生效）` });
+      message.success(`${toolName} 接入成功：${res.message}（重启工具后生效）`);
       await loadToolsAndActivity();
     } catch (e: any) {
-      toast.error(`接入失败：${e.message}`);
+      message.error(`接入失败：${e.message}`);
     } finally {
       setConnectingId(null);
     }
@@ -380,19 +456,22 @@ export default function App() {
       setInbox(items);
       setSelectedInboxUid(items[0]?.uid || null);
       if (items.length === 0) {
-        toast.info(`已检查 ${res.scannedFiles} 个会话`, { description: '所有高价值经验都已经在记忆库中了。' });
+        message.info(`已检查 ${res.scannedFiles} 个会话，所有高价值经验均已入库`);
       } else {
-        toast.success(`发现 ${items.length} 条待审新经验`);
+        message.success(`扫描发现 ${items.length} 条待审新经验`);
       }
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     } finally {
       setScanning(false);
     }
   };
 
   const extractPasteToInbox = async () => {
-    if (!retroContent.trim()) return;
+    if (!retroContent.trim()) {
+      message.warning('请粘贴对话内容或排障日志');
+      return;
+    }
     try {
       const res = await api<any>('/sessions/import', {
         method: 'POST',
@@ -421,16 +500,16 @@ export default function App() {
         };
       });
       if (items.length === 0) {
-        toast.warning('未识别出明确的工程问题与解法');
+        message.warning('未识别出明确的工程问题与解法');
       } else {
         setInbox((prev) => [...items, ...prev]);
         setSelectedInboxUid(items[0].uid);
         setRetroContent('');
-        setShowPasteBox(false);
-        toast.success(`已提炼 ${items.length} 条候选放入收件箱`);
+        setPasteModalOpen(false);
+        message.success(`已提炼 ${items.length} 条候选放入收件箱`);
       }
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     }
   };
 
@@ -456,10 +535,10 @@ export default function App() {
         if (selectedInboxUid === item.uid) setSelectedInboxUid(next[0]?.uid || null);
         return next;
       });
-      toast.success('已收入记忆库', { description: item.title });
+      message.success(`已收入记忆库：${item.title}`);
       await loadMemories();
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     }
   };
 
@@ -469,17 +548,17 @@ export default function App() {
       if (selectedInboxUid === uid) setSelectedInboxUid(next[0]?.uid || null);
       return next;
     });
-    toast.info('已忽略该候选');
+    message.info('已忽略该候选');
   };
 
   const updateInboxItem = (uid: string, patch: Partial<InboxItem>) => {
     setInbox((prev) => prev.map((x) => (x.uid === uid ? { ...x, ...patch } : x)));
   };
 
-  const openDrawer = async (id: string, editImmediately = false) => {
+  const openDrawer = async (id: string, initialTab = 'read') => {
     try {
       setDrawerMemId(id);
-      setDrawerEditMode(editImmediately);
+      setDrawerTab(initialTab);
       const d = await api<any>(`/memories/${id}`);
       setDrawerData(d);
       setEditTitle(d.memory.title || '');
@@ -488,14 +567,13 @@ export default function App() {
       setEditSolution(d.memory.solution || '');
       setEditAnti(d.memory.antiPattern || '');
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     }
   };
 
   const closeDrawer = () => {
     setDrawerMemId(null);
     setDrawerData(null);
-    setDrawerEditMode(false);
   };
 
   const saveEdit = async (id: string) => {
@@ -510,34 +588,41 @@ export default function App() {
           antiPattern: editAnti,
         }),
       });
-      toast.success('修改已保存', { description: '版本号已递增并重建向量索引' });
+      message.success('修改已保存，版本号已递增并重建向量索引');
       setDrawerData(await api<any>(`/memories/${id}`));
-      setDrawerEditMode(false);
+      setDrawerTab('read');
       await loadMemories();
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     }
   };
 
   const submitEvidence = async (id: string) => {
-    if (!evSourceId.trim()) return;
+    if (!evSourceId.trim()) {
+      message.warning('请填写证据编号（如 PR-128 / CI-9901）');
+      return;
+    }
     try {
       await api(`/memories/${id}/evidence`, {
         method: 'POST',
-        body: JSON.stringify({ sourceType: evType, sourceId: evSourceId.trim(), summary: evSummary.trim() || undefined }),
+        body: JSON.stringify({
+          sourceType: evType,
+          sourceId: evSourceId.trim(),
+          summary: evSummary.trim() || undefined,
+        }),
       });
       setEvSourceId('');
       setEvSummary('');
-      toast.success('已补充验证证据');
+      message.success('已补充验证证据');
       setDrawerData(await api<any>(`/memories/${id}`));
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     }
   };
 
   const handleCreate = async () => {
     if (!title.trim() && !problem.trim()) {
-      toast.warning('请至少填写标题或问题描述');
+      message.warning('请至少填写标题或问题描述');
       return;
     }
     try {
@@ -551,26 +636,24 @@ export default function App() {
           problem,
           solution,
           errorCodes: splitCsv(errorCodes),
-          techStack: splitCsv(techStack),
         }),
       });
       setTitle('');
       setProblem('');
       setSolution('');
       setErrorCodes('');
-      setTechStack('');
-      setShowCreateForm(false);
-      toast.success('已存入记忆库');
+      setCreateModalOpen(false);
+      message.success('已存入记忆库');
       await loadMemories();
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     }
   };
 
   const handleDelete = async (id: string) => {
     await api(`/memories/${id}`, { method: 'DELETE' });
     if (drawerMemId === id) closeDrawer();
-    toast.success('已删除该条记忆');
+    message.success('已删除该条记忆');
     await loadMemories();
   };
 
@@ -580,7 +663,11 @@ export default function App() {
       method: 'POST',
       body: JSON.stringify({ positive }),
     });
-    toast.success(res.autoQuarantined ? '连续负反馈触发熔断，已暂停注入' : positive ? '已标记有用' : '已降低召回权重');
+    if (res.autoQuarantined) {
+      message.warning('连续负反馈触发熔断，已暂停注入');
+    } else {
+      message.success(positive ? '已标记有用' : '已降低召回权重');
+    }
     await loadMemories();
     if (drawerMemId === id) setDrawerData(await api<any>(`/memories/${id}`));
   };
@@ -589,9 +676,13 @@ export default function App() {
     e?.stopPropagation();
     try {
       const res = await api<any>(`/memories/${id}/synthesize-skill`, { method: 'POST' });
-      setExportPreview({ title: `可执行 Skill · ${res.slug}`, filename: 'SKILL.md', markdown: res.markdown });
+      setExportPreview({
+        title: `可执行 Skill · ${res.slug}`,
+        filename: 'SKILL.md',
+        markdown: res.markdown,
+      });
     } catch (err: any) {
-      toast.error(err.message);
+      message.error(err.message);
     }
   };
 
@@ -602,12 +693,12 @@ export default function App() {
         body: JSON.stringify({ repoId: selectedRepo === 'ALL' ? null : selectedRepo }),
       });
       setExportPreview({
-        title: `AGENTS.md（含 ${res.count} 条有效记忆，可直接放进项目根目录）`,
+        title: `AGENTS.md（含 ${res.count} 条有效记忆，可直接放入项目根目录）`,
         filename: 'AGENTS.md',
         markdown: res.markdown,
       });
     } catch (err: any) {
-      toast.error(err.message);
+      message.error(err.message);
     }
   };
 
@@ -615,13 +706,18 @@ export default function App() {
     try {
       await api('/llm/config', {
         method: 'POST',
-        body: JSON.stringify({ enabled: llmEnabled, baseUrl: llmBaseUrl.trim(), model: llmModel.trim(), apiKey: llmApiKey.trim() }),
+        body: JSON.stringify({
+          enabled: llmEnabled,
+          baseUrl: llmBaseUrl.trim(),
+          model: llmModel.trim(),
+          apiKey: llmApiKey.trim(),
+        }),
       });
       setLlmApiKey('');
-      toast.success('精炼大模型配置已保存');
+      message.success('精炼大模型配置已保存');
       await loadLlmConfig();
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     }
   };
 
@@ -639,10 +735,10 @@ export default function App() {
           idleUnloadSecs: embIdle,
         }),
       });
-      toast.success('语义搜索配置已热生效');
+      message.success('语义搜索配置已保存并热生效');
       await loadEmbedding();
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     }
   };
 
@@ -656,919 +752,1183 @@ export default function App() {
         })
       );
     } catch (e: any) {
-      toast.error(e.message);
+      message.error(e.message);
     }
   };
 
-  const navItems: { id: Tab; label: string; icon: React.ReactNode; count?: number; highlight?: boolean }[] = [
-    { id: 'memories', label: '我的记忆库', icon: <BookMarked size={16} />, count: memories.length },
-    { id: 'inbox', label: '待审收件箱', icon: <Inbox size={16} />, count: inbox.length || undefined, highlight: inbox.length > 0 },
-    { id: 'tools', label: '工具与动态', icon: <Plug size={16} />, count: connectedCount || undefined },
-    { id: 'settings', label: '系统设置', icon: <Settings size={16} /> },
+  const menuItems = [
+    {
+      key: 'memories',
+      icon: <BookMarked size={16} />,
+      label: (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>我的记忆库</span>
+          <Badge count={memories.length} showZero color={isDark ? '#2d3348' : '#e2e8f0'} style={{ color: isDark ? '#cbd5e1' : '#334155', boxShadow: 'none' }} />
+        </div>
+      ),
+    },
+    {
+      key: 'inbox',
+      icon: <Inbox size={16} />,
+      label: (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>待审收件箱</span>
+          {inbox.length > 0 && <Badge count={inbox.length} color="#6c5ce7" />}
+        </div>
+      ),
+    },
+    {
+      key: 'tools',
+      icon: <Plug size={16} />,
+      label: (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>工具与动态</span>
+          {connectedCount > 0 && <Badge count={connectedCount} color="#10b981" />}
+        </div>
+      ),
+    },
+    {
+      key: 'settings',
+      icon: <Settings size={16} />,
+      label: '系统设置',
+    },
   ];
 
+  const borderColor = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)';
+  const blockTheme = isDark ? 'dark' : 'light';
+
   return (
-    <>
-      <Toaster position="bottom-right" theme={theme} richColors closeButton />
-
-      <div className="app-shell">
-        {/* 左侧精简导航栏 */}
-        <aside className="sidebar">
-          <div className="brand">
-            <div className="brand-mark"><Brain size={18} /></div>
+    <Layout style={{ height: '100vh', overflow: 'hidden' }}>
+      {/* 固定左侧边栏（绝不随右侧滚动） */}
+      <Sider
+        width={244}
+        style={{
+          height: '100vh',
+          borderRight: `1px solid ${borderColor}`,
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+      >
+        <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+          <div style={{ padding: '18px 18px 14px', display: 'flex', alignItems: 'center', gap: 11, borderBottom: `1px solid ${borderColor}` }}>
+            <div className="brand-mark">
+              <Brain size={18} />
+            </div>
             <div>
-              <h1>知微 · Memoria</h1>
-              <p>AI 编程记忆工作台</p>
+              <div style={{ fontWeight: 700, fontSize: 15.5, lineHeight: 1.2 }}>知微 · Memoria</div>
+              <Text type="secondary" style={{ fontSize: 11.5 }}>AI 编程记忆工作台</Text>
             </div>
           </div>
 
-          <div className="nav-group-label">工作台</div>
-          <nav style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {navItems.map((item) => {
-              const active = tab === item.id;
-              return (
-                <button key={item.id} className={`nav-item ${active ? 'active' : ''}`} onClick={() => setTab(item.id)}>
-                  {active && (
-                    <motion.div
-                      layoutId="nav-active-bg"
-                      className="nav-active-bg"
-                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                    />
-                  )}
-                  <span className="nav-left">{item.icon}<span>{item.label}</span></span>
-                  {item.count !== undefined && (
-                    <span className={`nav-count ${item.highlight ? 'highlight' : ''}`}>{item.count}</span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="sidebar-status">
-            <div className="row spread">
-              <span className="row" style={{ gap: 7, fontWeight: 600 }}>
-                <span className="live-dot" /> Daemon 在线
-              </span>
-              <span className="muted" style={{ fontSize: 11 }}>
-                {dashboard ? `${(dashboard.stats.dbSizeBytes / 1024).toFixed(0)} KB` : ''}
-              </span>
-            </div>
-            <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
-              已接入 <b>{connectedCount}</b> 款工具 · 覆盖 <b>{repoGroups.repos.length}</b> 个项目
-            </div>
+          <div style={{ padding: '12px 18px 4px' }}>
+            <Text type="secondary" style={{ fontSize: 11, fontWeight: 600, letterSpacing: '0.06em' }}>工作台</Text>
           </div>
-        </aside>
 
-        {/* 右侧主工作区 */}
-        <div className="workspace">
-          {/* 顶部 Command Bar */}
-          <header className="topbar">
-            <div className="cmd-search">
-              <Search size={15} />
-              <input
-                value={filterQ}
-                onChange={(e) => setFilterQ(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    setTab('memories');
-                    loadMemories();
-                  }
-                }}
-                placeholder="全局搜索记忆、报错码或项目名（回车检索）..."
-              />
-            </div>
+          <Menu
+            mode="inline"
+            selectedKeys={[tab]}
+            onClick={({ key }) => setTab(key as Tab)}
+            items={menuItems}
+            style={{ flex: 1, background: 'transparent' }}
+          />
 
-            <div className="row">
-              <button
-                className="btn btn-primary btn-sm"
-                disabled={scanning}
-                onClick={() => {
-                  setTab('inbox');
-                  scanIntoInbox();
-                }}
-              >
-                {scanning ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                扫描本机历史
-              </button>
-              <button
-                className="btn btn-secondary btn-icon"
-                title={theme === 'dark' ? '切换瓷白浅色主题' : '切换极光深色主题'}
-                onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-              >
-                {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
-              </button>
-            </div>
-          </header>
-
-          <main className="content">
-            {!token && (
-              <div className="banner">
-                请输入本地访问 Token（运行 <code>memoria console</code> 会自动填入）：
-                <div className="row" style={{ marginTop: 8 }}>
-                  <input value={tokenInput} onChange={(e) => setTokenInput(e.target.value)} placeholder="Bearer Token" style={{ maxWidth: 320 }} />
-                  <button className="btn btn-primary btn-sm" onClick={handleSaveToken}>连接</button>
-                </div>
+          <div style={{ padding: 14 }}>
+            <Card size="small" style={{ borderRadius: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <Badge status="processing" text={<Text strong style={{ fontSize: 12.5 }}>Daemon 在线</Text>} />
+                <Text type="secondary" style={{ fontSize: 11 }}>
+                  {dashboard ? `${(dashboard.stats.dbSizeBytes / 1024).toFixed(0)} KB` : ''}
+                </Text>
               </div>
-            )}
-            {error && <div className="banner">{error}</div>}
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                已接入 <Text strong>{connectedCount}</Text> 款工具 · 覆盖 <Text strong>{repoGroups.repos.length}</Text> 个项目
+              </Text>
+            </Card>
+          </div>
+        </div>
+      </Sider>
 
-            {/* ==================== 1. 我的记忆库（2 列 Bento 卡片 + 右侧滑出抽屉） ==================== */}
-            {tab === 'memories' && (
-              <section key="memories" className="page-enter">
-                <div className="row spread" style={{ marginBottom: 16 }}>
-                  <div>
-                    <h2 style={{ margin: 0, fontSize: 21, fontWeight: 700, letterSpacing: '-0.02em' }}>我的记忆库</h2>
-                    <div className="muted" style={{ marginTop: 4 }}>
-                      点击任意卡片在右侧展开完整根因、编辑与证据；一键导出项目 <code>AGENTS.md</code> 或可执行 <code>SKILL.md</code>
-                    </div>
-                  </div>
-                  <div className="row">
-                    <button className="btn btn-secondary" onClick={exportAgentsMd}>
-                      <FileText size={14} /> 导出 AGENTS.md
-                    </button>
-                    <button className="btn btn-primary" onClick={() => setShowCreateForm((v) => !v)}>
-                      <Plus size={14} /> {showCreateForm ? '收起' : '手动记一条'}
-                    </button>
-                  </div>
-                </div>
+      {/* 右侧主框架 */}
+      <Layout style={{ height: '100vh', overflow: 'hidden' }}>
+        {/* 固定顶部 Command Bar */}
+        <Header
+          style={{
+            height: 60,
+            lineHeight: 'normal',
+            padding: '0 28px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 16,
+            borderBottom: `1px solid ${borderColor}`,
+            backdropFilter: 'blur(16px)',
+            flexShrink: 0,
+          }}
+        >
+          <Input
+            prefix={<Search size={15} style={{ opacity: 0.55 }} />}
+            allowClear
+            value={filterQ}
+            onChange={(e) => setFilterQ(e.target.value)}
+            onPressEnter={() => {
+              setTab('memories');
+              loadMemories();
+            }}
+            placeholder="搜索记忆标题、报错码或项目名（回车检索）..."
+            style={{ width: 380, borderRadius: 10 }}
+          />
 
-                {/* 项目与类型筛选条 */}
-                <div className="row spread" style={{ marginBottom: 16, gap: 10 }}>
-                  <div className="row" style={{ gap: 6 }}>
-                    <button className={`chip ${selectedRepo === 'ALL' ? 'active' : ''}`} onClick={() => setSelectedRepo('ALL')}>
-                      全部 ({memories.length})
-                    </button>
-                    {repoGroups.personalCount > 0 && (
-                      <button className={`chip ${selectedRepo === 'PERSONAL' ? 'active' : ''}`} onClick={() => setSelectedRepo('PERSONAL')}>
-                        个人通用 ({repoGroups.personalCount})
-                      </button>
-                    )}
-                    {repoGroups.repos.map(([repo, count]) => (
-                      <button key={repo} className={`chip ${selectedRepo === repo ? 'active' : ''}`} onClick={() => setSelectedRepo(repo)}>
-                        <FolderGit2 size={12} /> {repo} ({count})
-                      </button>
-                    ))}
-                  </div>
-                  <select value={selectedType} onChange={(e) => setSelectedType(e.target.value)} style={{ width: 126 }}>
-                    <option value="ALL">全部类型</option>
-                    <option value="TROUBLESHOOTING">排障</option>
-                    <option value="EXPERIENCE">经验</option>
-                    <option value="CONSTRAINT">规范</option>
-                    <option value="PREFERENCE">偏好</option>
-                  </select>
-                </div>
+          <Space size={10}>
+            <Button
+              type="primary"
+              icon={<Sparkles size={14} />}
+              loading={scanning}
+              onClick={() => {
+                setTab('inbox');
+                scanIntoInbox();
+              }}
+            >
+              扫描本机历史
+            </Button>
+            <Segmented
+              value={mode}
+              onChange={(v) => setMode(v as 'dark' | 'light')}
+              options={[
+                { value: 'light', icon: <Sun size={14} style={{ verticalAlign: '-2px' }} /> },
+                { value: 'dark', icon: <Moon size={14} style={{ verticalAlign: '-2px' }} /> },
+              ]}
+            />
+          </Space>
+        </Header>
 
-                <AnimatePresence>
-                  {showCreateForm && (
-                    <motion.div
-                      initial={{ opacity: 0, height: 0 }}
-                      animate={{ opacity: 1, height: 'auto' }}
-                      exit={{ opacity: 0, height: 0 }}
-                      style={{ overflow: 'hidden', marginBottom: 16 }}
-                    >
-                      <div className="card form-box" style={{ borderColor: 'var(--accent)' }}>
-                        <strong>手动记录一条工程经验</strong>
-                        <div className="form-grid">
-                          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="一句话标题" />
-                          <input value={repoId} onChange={(e) => setRepoId(e.target.value)} placeholder="所属项目（留空表示通用）" />
-                          <select value={memoryType} onChange={(e) => setMemoryType(e.target.value)}>
-                            <option value="EXPERIENCE">经验总结</option>
-                            <option value="TROUBLESHOOTING">排障避坑</option>
-                            <option value="CONSTRAINT">强制规范</option>
-                            <option value="CONVENTION">团队约定</option>
-                            <option value="PREFERENCE">个人偏好</option>
-                          </select>
-                          <input value={errorCodes} onChange={(e) => setErrorCodes(e.target.value)} placeholder="报错码（可选，逗号分隔）" />
-                        </div>
-                        <textarea value={problem} onChange={(e) => setProblem(e.target.value)} placeholder="场景 / 遇到的问题" />
-                        <textarea value={solution} onChange={(e) => setSolution(e.target.value)} placeholder="最终解法 / 规范结论" />
-                        <div className="row">
-                          <button className="btn btn-primary btn-sm" onClick={handleCreate}>保存</button>
-                          <button className="btn btn-secondary btn-sm" onClick={() => setShowCreateForm(false)}>取消</button>
-                        </div>
-                      </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-
-                {visibleMemories.length === 0 ? (
-                  <div className="card empty-state">
-                    <div className="empty-icon"><BookMarked size={24} /></div>
-                    <strong>当前筛选下暂无记忆</strong>
-                    <div className="muted">试试切换项目筛选，或点右上角「扫描本机历史」从 OpenCode / Codex 中挖掘经验。</div>
-                  </div>
-                ) : (
-                  <div className="bento-memories">
-                    {visibleMemories.map((m) => (
-                      <div
-                        key={m.id}
-                        className={`card card-hover mem-card ${drawerMemId === m.id ? 'card-selected' : ''}`}
-                        onClick={() => openDrawer(m.id, false)}
-                      >
-                        <div style={{ display: 'grid', gap: 9 }}>
-                          <div className="row spread">
-                            <div className="row" style={{ gap: 6 }}>
-                              <span className={`pill ${m.scope?.repoId ? 'p-repo' : 'p-personal'}`}>
-                                {m.scope?.repoId ? <><FolderGit2 size={11} /> {m.scope.repoId}</> : '个人通用'}
-                              </span>
-                              <span className={`pill ${m.memoryType === 'TROUBLESHOOTING' ? 'p-orange' : 'p-green'}`}>
-                                {TYPE_LABEL[m.memoryType] || m.memoryType}
-                              </span>
-                              {m.state === 'QUARANTINED' && <span className="pill p-red">已暂停</span>}
-                            </div>
-                            <span className="muted" style={{ fontSize: 11.5 }}>v{m.version}</span>
-                          </div>
-
-                          <div className="mem-card-title">{m.title}</div>
-
-                          <div className="mem-card-excerpt">
-                            <RichText text={m.solution || m.rootCause || m.problem} />
-                          </div>
-                        </div>
-
-                        <div className="mem-card-footer">
-                          <div className="row" style={{ gap: 6 }}>
-                            <button className="btn btn-ghost btn-sm" onClick={(e) => handleFeedback(m.id, true, e)}>
-                              <ThumbsUp size={12} /> {m.positiveFeedback || 0}
-                            </button>
-                            <button className="btn btn-ghost btn-sm" onClick={(e) => handleFeedback(m.id, false, e)}>
-                              <ThumbsDown size={12} /> {m.negativeFeedback || 0}
-                            </button>
-                            <button className="btn btn-ghost btn-sm" onClick={(e) => generateSkill(m.id, e)}>
-                              <FileCode2 size={12} /> Skill
-                            </button>
-                          </div>
-                          <span className="row" style={{ gap: 4, color: 'var(--accent)', fontWeight: 500, fontSize: 12 }}>
-                            查看详情 <ArrowRight size={12} />
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {/* ==================== 2. 待审收件箱（Linear Triage 双栏审阅） ==================== */}
-            {tab === 'inbox' && (
-              <section key="inbox" className="page-enter">
-                <div className="row spread" style={{ marginBottom: 16 }}>
-                  <div>
-                    <h2 style={{ margin: 0, fontSize: 21, fontWeight: 700, letterSpacing: '-0.02em' }}>待审收件箱</h2>
-                    <div className="muted" style={{ marginTop: 4 }}>
-                      从历史会话提炼的候选经验先在这里把关，有用的收录、废话直接忽略。
-                    </div>
-                  </div>
-                  <div className="row">
-                    <select value={scanSource} onChange={(e) => setScanSource(e.target.value)} style={{ width: 230 }}>
-                      <option value="all">扫描全部本机工具</option>
-                      <option value="opencode">仅 OpenCode</option>
-                      <option value="codex">仅 Codex CLI</option>
-                      <option value="claude">仅 Claude Code</option>
-                      <option value="codeagent">仅 CodeAgentCLI</option>
-                      <option value="antigravity">仅 Antigravity</option>
-                    </select>
-                    <button className="btn btn-primary" disabled={scanning} onClick={scanIntoInbox}>
-                      {scanning ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
-                      {scanning ? '扫描中...' : '扫描到收件箱'}
-                    </button>
-                    <button className="btn btn-secondary" onClick={() => setShowPasteBox((v) => !v)}>
-                      <Plus size={14} /> 粘贴对话
-                    </button>
-                  </div>
-                </div>
-
-                {showPasteBox && (
-                  <div className="card form-box" style={{ marginBottom: 16, borderColor: 'var(--accent)' }}>
-                    <strong>手动粘贴一段对话或排障日志</strong>
-                    <div className="form-grid">
-                      <input value={retroName} onChange={(e) => setRetroName(e.target.value)} placeholder="标题（可选）" />
-                      <input value={retroRepo} onChange={(e) => setRetroRepo(e.target.value)} placeholder="所属项目（可选）" />
-                    </div>
-                    <textarea value={retroContent} onChange={(e) => setRetroContent(e.target.value)} placeholder="粘贴任意聊天记录或排障过程..." style={{ minHeight: 110 }} />
-                    <div>
-                      <button className="btn btn-primary btn-sm" onClick={extractPasteToInbox}>提炼到收件箱</button>
-                    </div>
-                  </div>
-                )}
-
-                {inbox.length === 0 ? (
-                  <div className="card empty-state">
-                    <div className="empty-icon"><Inbox size={26} /></div>
-                    <strong style={{ fontSize: 16 }}>收件箱已清空</strong>
-                    <div className="muted" style={{ maxWidth: 420 }}>
-                      {scanMeta
-                        ? `上次检查了 ${scanMeta.scanned} 个会话，所有高价值经验均已处理完毕。`
-                        : '点击下方按钮扫描你电脑上的 OpenCode / Codex / Claude / CodeAgentCLI 历史，挑选高价值经验入库。'}
-                    </div>
-                    <button className="btn btn-primary" style={{ marginTop: 6 }} disabled={scanning} onClick={scanIntoInbox}>
-                      {scanning ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
-                      立即扫描本机历史
-                    </button>
-                  </div>
-                ) : (
-                  <div className="triage-grid">
-                    {/* 左侧待审队列 */}
-                    <div className="triage-list">
-                      {inbox.map((item) => (
-                        <button
-                          key={item.uid}
-                          className={`triage-item ${activeInboxItem?.uid === item.uid ? 'active' : ''}`}
-                          onClick={() => setSelectedInboxUid(item.uid)}
-                        >
-                          <div className="row" style={{ gap: 5, marginBottom: 5 }}>
-                            <span className="pill p-repo">{item.source}</span>
-                            {item.repoId && <span className="pill p-personal">{item.repoId}</span>}
-                          </div>
-                          <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.4 }}>{item.title}</div>
-                        </button>
-                      ))}
-                    </div>
-
-                    {/* 右侧聚焦审阅大卡片 */}
-                    {activeInboxItem && (
-                      <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                        <div className="row spread" style={{ alignItems: 'flex-start' }}>
-                          <div>
-                            <div className="row" style={{ gap: 6, marginBottom: 8 }}>
-                              <span className="pill p-repo">{activeInboxItem.source}</span>
-                              <span className="pill p-personal">{activeInboxItem.repoId || '个人通用'}</span>
-                              <span className="pill p-green">{TYPE_LABEL[activeInboxItem.memoryType] || activeInboxItem.memoryType}</span>
-                            </div>
-                            <h3 style={{ margin: 0, fontSize: 17 }}>{activeInboxItem.title}</h3>
-                          </div>
-                          <div className="row">
-                            <button className="btn btn-primary" onClick={() => acceptInboxItem(activeInboxItem)}>
-                              <Check size={14} /> 收入记忆库
-                            </button>
-                            <button className="btn btn-secondary" onClick={() => updateInboxItem(activeInboxItem.uid, { editing: !activeInboxItem.editing })}>
-                              <Pencil size={14} /> {activeInboxItem.editing ? '预览' : '微调'}
-                            </button>
-                            <button className="btn btn-danger" onClick={() => ignoreInboxItem(activeInboxItem.uid)}>
-                              <X size={14} /> 忽略
-                            </button>
-                          </div>
-                        </div>
-
-                        {!activeInboxItem.editing ? (
-                          <div style={{ display: 'grid', gap: 10 }}>
-                            {activeInboxItem.problem && (
-                              <div className="detail-block b-problem">
-                                <span className="detail-block-label">场景 / 问题</span>
-                                <RichText text={activeInboxItem.problem} />
-                              </div>
-                            )}
-                            {activeInboxItem.rootCause && (
-                              <div className="detail-block b-root">
-                                <span className="detail-block-label">根因分析</span>
-                                <RichText text={activeInboxItem.rootCause} />
-                              </div>
-                            )}
-                            {activeInboxItem.solution && (
-                              <div className="detail-block b-solution">
-                                <span className="detail-block-label">结论 / 解法</span>
-                                <RichText text={activeInboxItem.solution} />
-                              </div>
-                            )}
-                            {activeInboxItem.antiPattern && (
-                              <div className="detail-block b-anti">
-                                <span className="detail-block-label">避坑提醒</span>
-                                <RichText text={activeInboxItem.antiPattern} />
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="form-box">
-                            <input value={activeInboxItem.title} onChange={(e) => updateInboxItem(activeInboxItem.uid, { title: e.target.value })} placeholder="标题" />
-                            <input value={activeInboxItem.repoId} onChange={(e) => updateInboxItem(activeInboxItem.uid, { repoId: e.target.value })} placeholder="所属项目" />
-                            <textarea value={activeInboxItem.problem} onChange={(e) => updateInboxItem(activeInboxItem.uid, { problem: e.target.value })} placeholder="场景/问题" />
-                            <input value={activeInboxItem.rootCause} onChange={(e) => updateInboxItem(activeInboxItem.uid, { rootCause: e.target.value })} placeholder="根因" />
-                            <textarea value={activeInboxItem.solution} onChange={(e) => updateInboxItem(activeInboxItem.uid, { solution: e.target.value })} placeholder="解法" />
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {/* ==================== 3. 工具与动态（Hero 概览 + 品牌工具卡） ==================== */}
-            {tab === 'tools' && (
-              <section key="tools" className="page-enter">
-                <div className="hero-banner">
-                  <div className="hero-grid">
-                    <div>
-                      <h2 className="hero-title">跨工具共享你的工程记忆</h2>
-                      <p className="hero-desc">
-                        一键接入本机 OpenCode、Codex CLI、Claude Code、CodeAgentCLI 等 AI 编程工具。写代码时自动回忆历史坑点，不再重复解释同一件事。
-                      </p>
-                      <div className="row">
-                        <button className="btn btn-primary" onClick={() => { setTab('inbox'); scanIntoInbox(); }}>
-                          <Sparkles size={14} /> 扫描本机历史
-                        </button>
-                        <button className="btn btn-secondary" onClick={loadToolsAndActivity}>
-                          <RefreshCw size={14} /> 刷新检测
-                        </button>
-                      </div>
-                    </div>
-                    <div className="hero-kpis">
-                      <div className="kpi-tile">
-                        <div className="kpi-num">{connectedCount}</div>
-                        <div className="kpi-label">已接入工具</div>
-                      </div>
-                      <div className="kpi-tile">
-                        <div className="kpi-num">{memories.length}</div>
-                        <div className="kpi-label">沉淀记忆</div>
-                      </div>
-                      <div className="kpi-tile">
-                        <div className="kpi-num">{repoGroups.repos.length}</div>
-                        <div className="kpi-label">覆盖项目</div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="bento-tools">
-                  {(toolsData?.tools || []).map((t: any) => {
-                    const b = TOOL_BRAND[t.id] || { abbr: 'AI', bg: 'var(--accent-soft)', fg: 'var(--accent)' };
-                    return (
-                      <div key={t.id} className="card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 14, borderColor: t.connected ? 'rgba(34,197,94,0.4)' : undefined }}>
-                        <div className="row spread" style={{ alignItems: 'flex-start' }}>
-                          <div className="row" style={{ gap: 11 }}>
-                            <div className="tool-icon-box" style={{ background: b.bg, color: b.fg }}>{b.abbr}</div>
-                            <div>
-                              <strong style={{ fontSize: 14.5 }}>{t.name}</strong>
-                              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>{t.mode}</div>
-                            </div>
-                          </div>
-                          {t.connected ? (
-                            <span className="pill p-green"><CheckCircle2 size={11} /> 已接入</span>
-                          ) : t.installed ? (
-                            <span className="pill p-repo">已安装</span>
-                          ) : (
-                            <span className="muted" style={{ fontSize: 11.5 }}>未安装</span>
-                          )}
-                        </div>
-                        <div className="row spread" style={{ paddingTop: 10, borderTop: '1px solid var(--border)' }}>
-                          <span className="muted" style={{ fontSize: 11, maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={t.configPath}>
-                            {t.configPath}
-                          </span>
-                          <button
-                            className={`btn btn-sm ${t.connected ? 'btn-secondary' : 'btn-primary'}`}
-                            disabled={connectingId === t.id}
-                            onClick={() => handleConnectTool(t.id, t.name)}
-                          >
-                            {connectingId === t.id ? <Loader2 size={12} className="spin" /> : null}
-                            {t.connected ? '重新写入' : '一键接入'}
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <div className="card" style={{ marginBottom: 18 }}>
-                  <div className="row spread">
-                    <div>
-                      <strong style={{ fontSize: 14 }}>通用透明代理（适配任意 OpenAI / Anthropic 客户端）</strong>
-                      <div className="muted" style={{ marginTop: 4 }}>
-                        Base URL 指向 <code className="inline-code">{toolsData?.proxyUrl || 'http://127.0.0.1:3721/proxy/v1'}</code> 即可免插件自动注入记忆
-                      </div>
-                    </div>
-                    <button
-                      className="btn btn-secondary btn-sm"
+        {/* 唯一独立滚动的主内容画布 */}
+        <Content style={{ overflowY: 'auto', padding: '24px 28px 60px' }}>
+          <div style={{ maxWidth: 1220, margin: '0 auto' }}>
+            {!token && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 16, borderRadius: 12 }}
+                message="需要连接本地 Daemon"
+                description={
+                  <Space style={{ marginTop: 8 }}>
+                    <Input.Password
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value)}
+                      placeholder="粘贴 daemon.json 中的 Bearer Token"
+                      style={{ width: 300 }}
+                    />
+                    <Button
+                      type="primary"
                       onClick={() => {
-                        navigator.clipboard.writeText(toolsData?.proxyUrl || 'http://127.0.0.1:3721/proxy/v1');
-                        toast.success('已复制代理地址');
+                        setStoredToken(tokenInput);
+                        setToken(tokenInput.trim());
+                        message.success('已连接到本地 Daemon');
                       }}
                     >
-                      <Copy size={13} /> 复制地址
-                    </button>
+                      连接
+                    </Button>
+                  </Space>
+                }
+              />
+            )}
+
+            {error && (
+              <Alert
+                type="error"
+                showIcon
+                closable
+                onClose={() => setError(null)}
+                message={error}
+                style={{ marginBottom: 16, borderRadius: 12 }}
+              />
+            )}
+
+            {/* ==================== 1. 我的记忆库 ==================== */}
+            {tab === 'memories' && (
+              <div key="memories" className="page-enter">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 18, flexWrap: 'wrap', gap: 12 }}>
+                  <div>
+                    <Title level={4} style={{ margin: 0 }}>我的记忆库</Title>
+                    <Text type="secondary" style={{ fontSize: 13 }}>
+                      点击任意卡片展开右侧抽屉查看完整根因、在线编辑、验证证据或导出 <code>SKILL.md</code>
+                    </Text>
                   </div>
+                  <Space>
+                    <Button icon={<FileText size={14} />} onClick={exportAgentsMd}>
+                      导出 AGENTS.md
+                    </Button>
+                    <Button type="primary" icon={<Plus size={14} />} onClick={() => setCreateModalOpen(true)}>
+                      手动记一条
+                    </Button>
+                  </Space>
                 </div>
 
-                <h3 style={{ margin: '0 0 10px', fontSize: 15, display: 'flex', alignItems: 'center', gap: 7 }}>
-                  <Activity size={16} style={{ color: 'var(--accent)' }} /> 最近记忆动态
-                </h3>
-                <div className="card">
-                  {(activity?.recentMemories || []).length === 0 ? (
-                    <div className="muted">暂无动态</div>
-                  ) : (
-                    <div style={{ display: 'grid', gap: 10 }}>
-                      {(activity?.recentMemories || []).slice(0, 8).map((item: any) => (
-                        <div
-                          key={item.id}
-                          className="row spread"
-                          style={{ paddingBottom: 10, borderBottom: '1px solid var(--border)', cursor: 'pointer' }}
-                          onClick={() => { setTab('memories'); openDrawer(item.id, false); }}
-                        >
-                          <div className="row" style={{ gap: 7 }}>
-                            <span className={`pill ${item.kind === 'reused' ? 'p-green' : 'p-personal'}`}>
-                              {item.kind === 'reused' ? `复用 ${item.hitCount} 次` : '新沉淀'}
-                            </span>
-                            {item.repoId && <span className="pill p-repo">{item.repoId}</span>}
-                            <strong style={{ fontSize: 13.5 }}>{item.title}</strong>
-                          </div>
-                          <span className="muted" style={{ fontSize: 11.5 }}>{String(item.updatedAt || '').slice(0, 16).replace('T', ' ')}</span>
-                        </div>
+                {/* 项目 + 类型筛选条 */}
+                <Card size="small" style={{ marginBottom: 18 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                    <Space wrap size={[6, 6]}>
+                      <Tag.CheckableTag checked={selectedRepo === 'ALL'} onChange={() => setSelectedRepo('ALL')}>
+                        全部 ({memories.length})
+                      </Tag.CheckableTag>
+                      {repoGroups.personalCount > 0 && (
+                        <Tag.CheckableTag checked={selectedRepo === 'PERSONAL'} onChange={() => setSelectedRepo('PERSONAL')}>
+                          个人通用 ({repoGroups.personalCount})
+                        </Tag.CheckableTag>
+                      )}
+                      {repoGroups.repos.map(([repo, count]) => (
+                        <Tag.CheckableTag key={repo} checked={selectedRepo === repo} onChange={() => setSelectedRepo(repo)}>
+                          <FolderGit2 size={11} style={{ marginRight: 4, verticalAlign: '-1px' }} />
+                          {repo} ({count})
+                        </Tag.CheckableTag>
                       ))}
-                    </div>
-                  )}
+                    </Space>
+
+                    <Select
+                      value={selectedType}
+                      onChange={setSelectedType}
+                      style={{ width: 130 }}
+                      options={[
+                        { value: 'ALL', label: '全部类型' },
+                        { value: 'TROUBLESHOOTING', label: '排障避坑' },
+                        { value: 'EXPERIENCE', label: '工程经验' },
+                        { value: 'CONSTRAINT', label: '强制规范' },
+                        { value: 'PREFERENCE', label: '个人偏好' },
+                      ]}
+                    />
+                  </div>
+                </Card>
+
+                {visibleMemories.length === 0 ? (
+                  <Card>
+                    <Empty description="当前筛选条件下暂无记忆">
+                      <Button
+                        type="primary"
+                        icon={<Sparkles size={14} />}
+                        onClick={() => {
+                          setTab('inbox');
+                          scanIntoInbox();
+                        }}
+                      >
+                        扫描本机历史会话
+                      </Button>
+                    </Empty>
+                  </Card>
+                ) : (
+                  <Row gutter={[16, 16]}>
+                    {visibleMemories.map((m) => {
+                      const tm = TYPE_META[m.memoryType] || { label: m.memoryType, color: 'default' };
+                      return (
+                        <Col xs={24} xl={12} key={m.id}>
+                          <Card
+                            hoverable
+                            className="mem-card-ant"
+                            onClick={() => openDrawer(m.id, 'read')}
+                            style={{
+                              borderColor: drawerMemId === m.id ? '#6c5ce7' : undefined,
+                            }}
+                            styles={{ body: { height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 12, padding: 18 } }}
+                          >
+                            <div style={{ display: 'grid', gap: 10 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <Space size={4} wrap>
+                                  <Tag bordered={false} color={m.scope?.repoId ? 'blue' : 'purple'}>
+                                    {m.scope?.repoId ? m.scope.repoId : '个人通用'}
+                                  </Tag>
+                                  <Tag bordered={false} color={tm.color}>{tm.label}</Tag>
+                                  {m.state === 'QUARANTINED' && <Tag color="error">已暂停</Tag>}
+                                </Space>
+                                <Text type="secondary" style={{ fontSize: 12 }}>v{m.version}</Text>
+                              </div>
+
+                              <div className="mem-title-clamp">{m.title}</div>
+
+                              <div className="mem-excerpt-clamp">
+                                <RichText text={m.solution || m.rootCause || m.problem} />
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 10, borderTop: `1px solid ${borderColor}` }}>
+                              <Space size={2}>
+                                <Tooltip title="标记有用">
+                                  <Button type="text" size="small" icon={<ThumbsUp size={13} />} onClick={(e) => handleFeedback(m.id, true, e)}>
+                                    {m.positiveFeedback || 0}
+                                  </Button>
+                                </Tooltip>
+                                <Tooltip title="标记无用">
+                                  <Button type="text" size="small" icon={<ThumbsDown size={13} />} onClick={(e) => handleFeedback(m.id, false, e)}>
+                                    {m.negativeFeedback || 0}
+                                  </Button>
+                                </Tooltip>
+                                <Tooltip title="导出为可执行 SKILL.md">
+                                  <Button type="text" size="small" icon={<FileCode2 size={13} />} onClick={(e) => generateSkill(m.id, e)}>
+                                    Skill
+                                  </Button>
+                                </Tooltip>
+                              </Space>
+                              <Text style={{ fontSize: 12.5, color: '#6c5ce7', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                详情 <ArrowRight size={13} />
+                              </Text>
+                            </div>
+                          </Card>
+                        </Col>
+                      );
+                    })}
+                  </Row>
+                )}
+              </div>
+            )}
+
+            {/* ==================== 2. 待审收件箱（Triage 双栏） ==================== */}
+            {tab === 'inbox' && (
+              <div key="inbox" className="page-enter">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 18, flexWrap: 'wrap', gap: 12 }}>
+                  <div>
+                    <Title level={4} style={{ margin: 0 }}>待审收件箱</Title>
+                    <Text type="secondary" style={{ fontSize: 13 }}>
+                      从本机历史会话提炼出的候选经验先在这里把关，有用的点「收录」、废话直接「忽略」
+                    </Text>
+                  </div>
+                  <Space wrap>
+                    <Select
+                      value={scanSource}
+                      onChange={setScanSource}
+                      style={{ width: 200 }}
+                      options={[
+                        { value: 'all', label: '全部本机工具' },
+                        { value: 'opencode', label: '仅 OpenCode' },
+                        { value: 'codex', label: '仅 Codex CLI' },
+                        { value: 'claude', label: '仅 Claude Code' },
+                        { value: 'codeagent', label: '仅 CodeAgentCLI' },
+                        { value: 'antigravity', label: '仅 Antigravity' },
+                      ]}
+                    />
+                    <Button type="primary" icon={<Sparkles size={14} />} loading={scanning} onClick={scanIntoInbox}>
+                      扫描到收件箱
+                    </Button>
+                    <Button icon={<Plus size={14} />} onClick={() => setPasteModalOpen(true)}>
+                      粘贴对话提炼
+                    </Button>
+                  </Space>
                 </div>
-              </section>
+
+                {inbox.length === 0 ? (
+                  <Card>
+                    <Empty
+                      image={Empty.PRESENTED_IMAGE_SIMPLE}
+                      description={
+                        scanMeta
+                          ? `上次检查了 ${scanMeta.scanned} 个会话，所有高价值经验均已处理完毕`
+                          : '收件箱是空的，扫描本机 OpenCode / Codex / Claude 历史挖掘尚未沉淀的经验'
+                      }
+                    >
+                      <Button type="primary" icon={<Sparkles size={14} />} loading={scanning} onClick={scanIntoInbox}>
+                        立即扫描本机历史
+                      </Button>
+                    </Empty>
+                  </Card>
+                ) : (
+                  <Row gutter={16} align="top">
+                    <Col xs={24} md={9}>
+                      <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                        {inbox.map((item) => {
+                          const active = activeInboxItem?.uid === item.uid;
+                          return (
+                            <Card
+                              key={item.uid}
+                              size="small"
+                              hoverable
+                              onClick={() => setSelectedInboxUid(item.uid)}
+                              style={{
+                                borderColor: active ? '#6c5ce7' : undefined,
+                                background: active ? (isDark ? 'rgba(108,92,231,0.14)' : 'rgba(108,92,231,0.06)') : undefined,
+                              }}
+                            >
+                              <Space size={4} style={{ marginBottom: 6 }}>
+                                <Tag bordered={false} color="blue">{item.source}</Tag>
+                                {item.repoId && <Tag bordered={false} color="purple">{item.repoId}</Tag>}
+                              </Space>
+                              <div style={{ fontWeight: 600, fontSize: 13.5, lineHeight: 1.4 }}>{item.title}</div>
+                            </Card>
+                          );
+                        })}
+                      </Space>
+                    </Col>
+
+                    <Col xs={24} md={15}>
+                      {activeInboxItem && (
+                        <Card
+                          title={
+                            <Space wrap>
+                              <Tag bordered={false} color="blue">{activeInboxItem.source}</Tag>
+                              <Tag bordered={false} color="purple">{activeInboxItem.repoId || '个人通用'}</Tag>
+                              <span>{activeInboxItem.title}</span>
+                            </Space>
+                          }
+                          extra={
+                            <Space>
+                              <Button type="primary" icon={<Check size={14} />} onClick={() => acceptInboxItem(activeInboxItem)}>
+                                收录
+                              </Button>
+                              <Button
+                                icon={<Pencil size={14} />}
+                                onClick={() => updateInboxItem(activeInboxItem.uid, { editing: !activeInboxItem.editing })}
+                              >
+                                {activeInboxItem.editing ? '预览' : '微调'}
+                              </Button>
+                              <Button danger icon={<X size={14} />} onClick={() => ignoreInboxItem(activeInboxItem.uid)}>
+                                忽略
+                              </Button>
+                            </Space>
+                          }
+                        >
+                          {!activeInboxItem.editing ? (
+                            <Space direction="vertical" style={{ width: '100%' }} size={12}>
+                              {activeInboxItem.problem && (
+                                <div className={`detail-block ${blockTheme} b-problem`}>
+                                  <span className="detail-block-label">场景 / 问题</span>
+                                  <RichText text={activeInboxItem.problem} />
+                                </div>
+                              )}
+                              {activeInboxItem.rootCause && (
+                                <div className={`detail-block ${blockTheme} b-root`}>
+                                  <span className="detail-block-label">根因分析</span>
+                                  <RichText text={activeInboxItem.rootCause} />
+                                </div>
+                              )}
+                              {activeInboxItem.solution && (
+                                <div className={`detail-block ${blockTheme} b-solution`}>
+                                  <span className="detail-block-label">结论 / 解法</span>
+                                  <RichText text={activeInboxItem.solution} />
+                                </div>
+                              )}
+                              {activeInboxItem.antiPattern && (
+                                <div className={`detail-block ${blockTheme} b-anti`}>
+                                  <span className="detail-block-label">避坑提醒</span>
+                                  <RichText text={activeInboxItem.antiPattern} />
+                                </div>
+                              )}
+                            </Space>
+                          ) : (
+                            <Space direction="vertical" style={{ width: '100%' }} size={10}>
+                              <Input value={activeInboxItem.title} onChange={(e) => updateInboxItem(activeInboxItem.uid, { title: e.target.value })} addonBefore="标题" />
+                              <Input value={activeInboxItem.repoId} onChange={(e) => updateInboxItem(activeInboxItem.uid, { repoId: e.target.value })} addonBefore="项目" placeholder="留空为个人通用" />
+                              <Input.TextArea rows={3} value={activeInboxItem.problem} onChange={(e) => updateInboxItem(activeInboxItem.uid, { problem: e.target.value })} placeholder="场景 / 问题" />
+                              <Input value={activeInboxItem.rootCause} onChange={(e) => updateInboxItem(activeInboxItem.uid, { rootCause: e.target.value })} addonBefore="根因" />
+                              <Input.TextArea rows={4} value={activeInboxItem.solution} onChange={(e) => updateInboxItem(activeInboxItem.uid, { solution: e.target.value })} placeholder="结论 / 解法" />
+                            </Space>
+                          )}
+                        </Card>
+                      )}
+                    </Col>
+                  </Row>
+                )}
+              </div>
+            )}
+
+            {/* ==================== 3. 工具与动态 ==================== */}
+            {tab === 'tools' && (
+              <div key="tools" className="page-enter">
+                <div className={`hero-ant ${blockTheme}`}>
+                  <Row gutter={[20, 16]} align="middle">
+                    <Col xs={24} lg={13}>
+                      <Title level={3} style={{ margin: '0 0 6px' }}>跨工具共享你的工程记忆</Title>
+                      <Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>
+                        一键接入本机 OpenCode、Codex CLI、Claude Code、CodeAgentCLI 等 AI 编程工具，写代码时自动注入历史避坑经验。
+                      </Text>
+                      <Space>
+                        <Button
+                          type="primary"
+                          icon={<Sparkles size={14} />}
+                          onClick={() => {
+                            setTab('inbox');
+                            scanIntoInbox();
+                          }}
+                        >
+                          扫描本机历史
+                        </Button>
+                        <Button icon={<RefreshCw size={14} />} onClick={loadToolsAndActivity}>
+                          刷新检测
+                        </Button>
+                      </Space>
+                    </Col>
+                    <Col xs={24} lg={11}>
+                      <Row gutter={12}>
+                        <Col span={8}>
+                          <Card size="small" style={{ height: '100%' }}>
+                            <Statistic title={<span style={{ whiteSpace: 'nowrap' }}>已接入</span>} value={connectedCount} suffix="款" />
+                          </Card>
+                        </Col>
+                        <Col span={8}>
+                          <Card size="small" style={{ height: '100%' }}>
+                            <Statistic title={<span style={{ whiteSpace: 'nowrap' }}>沉淀记忆</span>} value={memories.length} suffix="条" />
+                          </Card>
+                        </Col>
+                        <Col span={8}>
+                          <Card size="small" style={{ height: '100%' }}>
+                            <Statistic title={<span style={{ whiteSpace: 'nowrap' }}>覆盖项目</span>} value={repoGroups.repos.length} suffix="个" />
+                          </Card>
+                        </Col>
+                      </Row>
+                    </Col>
+                  </Row>
+                </div>
+
+                <Row gutter={[16, 16]} style={{ marginBottom: 20 }}>
+                  {(toolsData?.tools || []).map((t: any) => {
+                    const b = TOOL_BRAND[t.id] || { abbr: 'AI', bg: '#6c5ce7', color: '#fff' };
+                    return (
+                      <Col xs={24} md={12} xl={8} key={t.id}>
+                        <Card
+                          size="small"
+                          style={{
+                            height: '100%',
+                            borderColor: t.connected ? '#10b981' : undefined,
+                          }}
+                          styles={{ body: { display: 'flex', flexDirection: 'column', justifyContent: 'space-between', height: '100%', gap: 14, padding: 16 } }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
+                            <Space size={11} align="start">
+                              <Avatar shape="square" size={38} style={{ backgroundColor: b.bg, color: b.color, fontWeight: 700, borderRadius: 10 }}>
+                                {b.abbr}
+                              </Avatar>
+                              <div>
+                                <div style={{ fontWeight: 600, fontSize: 14.5 }}>{t.name}</div>
+                                <Text type="secondary" style={{ fontSize: 12 }}>{t.mode}</Text>
+                              </div>
+                            </Space>
+                            {t.connected ? (
+                              <Badge status="success" text={<Text style={{ fontSize: 12, color: '#10b981' }}>已接入</Text>} />
+                            ) : t.installed ? (
+                              <Badge status="processing" text={<Text style={{ fontSize: 12 }}>已安装</Text>} />
+                            ) : (
+                              <Badge status="default" text={<Text type="secondary" style={{ fontSize: 12 }}>未安装</Text>} />
+                            )}
+                          </div>
+
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 10, borderTop: `1px solid ${borderColor}` }}>
+                            <Tooltip title={t.configPath}>
+                              <Text type="secondary" ellipsis style={{ maxWidth: 170, fontSize: 11.5 }}>
+                                {t.configPath}
+                              </Text>
+                            </Tooltip>
+                            <Button
+                              size="small"
+                              type={t.connected ? 'default' : 'primary'}
+                              loading={connectingId === t.id}
+                              onClick={() => handleConnectTool(t.id, t.name)}
+                            >
+                              {t.connected ? '重新写入' : '一键接入'}
+                            </Button>
+                          </div>
+                        </Card>
+                      </Col>
+                    );
+                  })}
+                </Row>
+
+                <Card size="small" style={{ marginBottom: 20 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                    <div>
+                      <Text strong>通用透明代理（适配任意 OpenAI / Anthropic 客户端）</Text>
+                      <div>
+                        <Text type="secondary" style={{ fontSize: 12.5 }}>
+                          将客户端 Base URL 指向{' '}
+                          <Text code copyable>{toolsData?.proxyUrl || 'http://127.0.0.1:3721/proxy/v1'}</Text>{' '}
+                          即可免插件自动注入记忆
+                        </Text>
+                      </div>
+                    </div>
+                  </div>
+                </Card>
+
+                <Card
+                  title={
+                    <Space size={7}>
+                      <Activity size={16} style={{ color: '#6c5ce7' }} />
+                      <span>最近记忆动态</span>
+                    </Space>
+                  }
+                >
+                  {(activity?.recentMemories || []).length === 0 ? (
+                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无动态" />
+                  ) : (
+                    <Timeline
+                      items={(activity?.recentMemories || []).slice(0, 8).map((item: any) => ({
+                        color: item.kind === 'reused' ? 'green' : 'purple',
+                        children: (
+                          <div
+                            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', gap: 12 }}
+                            onClick={() => {
+                              setTab('memories');
+                              openDrawer(item.id, 'read');
+                            }}
+                          >
+                            <Space size={6} wrap>
+                              <Tag bordered={false} color={item.kind === 'reused' ? 'green' : 'purple'}>
+                                {item.kind === 'reused' ? `复用 ${item.hitCount} 次` : '新沉淀'}
+                              </Tag>
+                              {item.repoId && <Tag bordered={false} color="blue">{item.repoId}</Tag>}
+                              <Text strong><RichText text={item.title} /></Text>
+                            </Space>
+                            <Text type="secondary" style={{ fontSize: 12, flexShrink: 0 }}>
+                              {String(item.updatedAt || '').slice(0, 16).replace('T', ' ')}
+                            </Text>
+                          </div>
+                        ),
+                      }))}
+                    />
+                  )}
+                </Card>
+              </div>
             )}
 
             {/* ==================== 4. 系统设置 ==================== */}
             {tab === 'settings' && (
-              <section key="settings" className="page-enter">
-                <h2 style={{ margin: '0 0 14px', fontSize: 21, fontWeight: 700, letterSpacing: '-0.02em' }}>系统设置</h2>
-
-                <div className="segmented">
-                  {(
-                    [
-                      ['llm', '精炼大模型', <Bot size={14} key="i1" />],
-                      ['model', '语义搜索', <Cpu size={14} key="i2" />],
-                      ['share', '团队分享', <Share2 size={14} key="i3" />],
-                      ['privacy', '备份与诊断', <ShieldCheck size={14} key="i4" />],
-                    ] as [SettingsSubTab, string, React.ReactNode][]
-                  ).map(([k, label, icon]) => (
-                    <button key={k} className={`seg-btn ${settingsSub === k ? 'active' : ''}`} onClick={() => setSettingsSub(k)}>
-                      {settingsSub === k && <motion.div layoutId="settings-seg" className="seg-pill" transition={{ type: 'spring', stiffness: 420, damping: 32 }} />}
-                      {icon} {label}
-                    </button>
-                  ))}
-                </div>
-
-                {settingsSub === 'llm' && (
-                  <div className="card form-box" style={{ maxWidth: 760 }}>
-                    <strong>精炼大模型配置（强烈推荐）</strong>
-                    <div className="muted">接入本机 Ollama 或任意 OpenAI 兼容模型（DeepSeek / Qwen / GPT）后，自动把长会话精炼成高密度复盘卡片。</div>
-                    <div className="form-grid">
-                      <div>
-                        <div className="muted" style={{ marginBottom: 5 }}>大模型精炼开关</div>
-                        <select value={llmEnabled ? 'on' : 'off'} onChange={(e) => setLlmEnabled(e.target.value === 'on')}>
-                          <option value="off">关闭（纯本地离线规则）</option>
-                          <option value="on">开启（大模型精炼，异常自动回退）</option>
-                        </select>
-                      </div>
-                      <div>
-                        <div className="muted" style={{ marginBottom: 5 }}>模型名称</div>
-                        <input value={llmModel} onChange={(e) => setLlmModel(e.target.value)} placeholder="qwen2.5-coder:7b / deepseek-chat" />
-                      </div>
-                      <div>
-                        <div className="muted" style={{ marginBottom: 5 }}>接口地址（OpenAI 兼容 /v1）</div>
-                        <input value={llmBaseUrl} onChange={(e) => setLlmBaseUrl(e.target.value)} placeholder="http://127.0.0.1:11434/v1" />
-                      </div>
-                      <div>
-                        <div className="muted" style={{ marginBottom: 5 }}>API Key（Ollama 可留空）{llmHasKey ? ' · 已保存' : ''}</div>
-                        <input type="password" value={llmApiKey} onChange={(e) => setLlmApiKey(e.target.value)} placeholder={llmHasKey ? '已保存（留空不变）' : 'sk-...'} />
-                      </div>
-                    </div>
-                    <div>
-                      <button className="btn btn-primary" onClick={saveLlmConfig}><Check size={14} /> 保存配置</button>
-                    </div>
-                  </div>
-                )}
-
-                {settingsSub === 'model' && (
-                  <div className="card form-box" style={{ maxWidth: 760 }}>
-                    <div className="muted">控制记忆检索时使用的本地向量模型（默认零依赖离线可用）。</div>
-                    <div className="form-grid">
-                      <div>
-                        <div className="muted" style={{ marginBottom: 5 }}>向量模型来源</div>
-                        <select
-                          value={embProvider}
-                          onChange={(e) => {
-                            const p = e.target.value;
-                            setEmbProvider(p);
-                            if (p === 'builtin') setEmbDim(256);
-                            if (p === 'onnx') { setEmbModel('bge-small-zh-v1.5'); setEmbDim(512); }
-                            if (p === 'local-http') { setEmbModel('bge-m3'); setEmbDim(1024); }
-                          }}
-                        >
-                          <option value="builtin">内置轻量向量（零依赖，默认）</option>
-                          <option value="onnx">离线 ONNX 模型（BGE-small-zh）</option>
-                          <option value="local-http">本机 Ollama / vLLM 服务</option>
-                        </select>
-                      </div>
-                      <div>
-                        <div className="muted" style={{ marginBottom: 5 }}>语义搜索</div>
-                        <select value={embEnabled ? 'on' : 'off'} onChange={(e) => setEmbEnabled(e.target.value === 'on')}>
-                          <option value="on">开启（关键词 + 语义混合）</option>
-                          <option value="off">仅关键词（极省资源）</option>
-                        </select>
-                      </div>
-                      {embProvider === 'local-http' && (
-                        <>
-                          <input value={embBaseUrl} onChange={(e) => setEmbBaseUrl(e.target.value)} placeholder="http://127.0.0.1:11434/v1" />
-                          <input value={embModel} onChange={(e) => setEmbModel(e.target.value)} placeholder="bge-m3" />
-                        </>
-                      )}
-                      {embProvider === 'onnx' && (
-                        <>
-                          <input value={embModelDir} onChange={(e) => setEmbModelDir(e.target.value)} placeholder="./models/bge-small-zh-v1.5" />
-                          <input value={embModel} onChange={(e) => setEmbModel(e.target.value)} placeholder="bge-small-zh-v1.5" />
-                        </>
-                      )}
-                    </div>
-                    <div className="row">
-                      <button className="btn btn-primary" onClick={saveEmbeddingConfig}>保存设置</button>
-                      <button className="btn btn-secondary" onClick={async () => setEmbTestResult(await api('/embedding/test', { method: 'POST', body: JSON.stringify({}) }))}>测试速度</button>
-                      <button className="btn btn-secondary" onClick={async () => {
-                        const r = await api<any>('/index/rebuild', { method: 'POST' });
-                        toast.success(`已重建 ${r.rebuilt} 条记忆的向量索引`);
-                        loadEmbedding();
-                      }}>重建索引</button>
-                    </div>
-                    {embTestResult && (
-                      <div className="muted">
-                        测试结果：{embTestResult.ok ? `正常 · ${embTestResult.dimension} 维 · ${embTestResult.latencyMs?.toFixed(2)}ms` : `失败：${embTestResult.error}`}
-                      </div>
-                    )}
-                    {embStatus && <div className="muted">已索引向量：{embStatus.indexedVectors ?? 0} 条</div>}
-                  </div>
-                )}
-
-                {settingsSub === 'share' && (
-                  <div className="card form-box" style={{ maxWidth: 760 }}>
-                    <div className="muted">把你验证过的经验自动脱敏（清理密钥/邮箱/内网 IP）后分享到团队或仓库共享池。</div>
-                    <div className="row">
-                      <input value={promId} onChange={(e) => setPromId(e.target.value)} placeholder="记忆 ID（可从右侧详情抽屉自动带入）" style={{ flex: 1 }} />
-                      <select value={promTarget} onChange={(e) => setPromTarget(e.target.value as any)} style={{ width: 150 }}>
-                        <option value="L2-Repo">仓库共享池</option>
-                        <option value="L2-Team">团队共享池</option>
-                      </select>
-                      <button className="btn btn-secondary" onClick={async () => setPromPreview(await api('/promotions/preview', { method: 'POST', body: JSON.stringify({ memoryId: promId.trim(), targetPool: promTarget }) }))}>脱敏检查</button>
-                      <button className="btn btn-primary" onClick={async () => {
-                        await api('/promotions', { method: 'POST', body: JSON.stringify({ memoryId: promId.trim(), targetPool: promTarget }) });
-                        toast.success('已提交分享申请');
-                        loadPromotions();
-                      }}>确认分享</button>
-                    </div>
-                    {promPreview && (
-                      <div className="detail-block b-problem">
-                        <div>{promPreview.report?.eligible ? '✓ 满足分享条件' : '✗ 尚不满足分享条件'}</div>
-                        {(promPreview.report?.reasons || []).map((r: string, i: number) => (
-                          <div key={i} className="muted" style={{ marginTop: 4 }}>• {r}</div>
-                        ))}
-                      </div>
-                    )}
-                    {promotions.length > 0 && <div className="muted">历史分享记录：{promotions.length} 条</div>}
-                  </div>
-                )}
-
-                {settingsSub === 'privacy' && (
-                  <div style={{ display: 'grid', gap: 14, maxWidth: 760 }}>
-                    <div className="card form-box">
-                      <strong style={{ display: 'flex', alignItems: 'center', gap: 7 }}><Database size={15} /> 本地数据备份与清理</strong>
-                      <div className="muted">所有记忆默认仅保存在你本机 SQLite，不会自动上传。</div>
-                      <div className="row">
-                        <button className="btn btn-primary" onClick={async () => {
-                          const data = await api('/privacy/export');
-                          const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-                          const a = document.createElement('a');
-                          a.href = URL.createObjectURL(blob);
-                          a.download = 'memoria-export.json';
-                          a.click();
-                          toast.success('已导出 JSON 备份');
-                        }}><Download size={14} /> 导出全部记忆 (JSON)</button>
-                        <button className="btn btn-danger" onClick={async () => {
-                          const r = await api<any>('/privacy/purge-events', { method: 'POST', body: JSON.stringify({ olderThanDays: 30 }) });
-                          toast.success(`已清理 ${r.deleted} 条 30 天前日志`);
-                        }}><Trash2 size={14} /> 清理 30 天前临时日志</button>
-                      </div>
-                    </div>
-
-                    <div className="card">
-                      <div className="row spread">
-                        <div>
-                          <strong style={{ display: 'flex', alignItems: 'center', gap: 7 }}><Wrench size={15} /> 高级：检索命中诊断</strong>
-                          <div className="muted">仅在排查某条记忆为何未自动注入时使用</div>
-                        </div>
-                        <button className="btn btn-secondary btn-sm" onClick={() => setShowDiag((v) => !v)}>
-                          {showDiag ? <ChevronUp size={14} /> : <ChevronDown size={14} />} {showDiag ? '收起' : '展开'}
-                        </button>
-                      </div>
-                      {showDiag && (
-                        <div className="form-box" style={{ marginTop: 12 }}>
-                          <div className="row">
-                            <input value={diagQuery} onChange={(e) => setDiagQuery(e.target.value)} placeholder="测试问题..." style={{ flex: 1 }} />
-                            <select value={diagRepo} onChange={(e) => setDiagRepo(e.target.value)} style={{ width: 170 }}>
-                              <option value="">不限定项目</option>
-                              {repoGroups.repos.map(([repo]) => <option key={repo} value={repo}>{repo}</option>)}
-                            </select>
-                            <button className="btn btn-primary btn-sm" onClick={runDiagSearch}>诊断</button>
-                          </div>
-                          {diagResult && (
-                            <div className="muted">
-                              耗时 {diagResult.latencyMs?.toFixed(1)}ms · 命中 {diagResult.items?.length || 0} 条 · 过滤 {diagResult.filtered?.length || 0} 条
-                              {(diagResult.filtered || []).map((f: any, idx: number) => (
-                                <div key={idx} style={{ marginTop: 4 }}>[{f.stage}] {f.title} — {f.reason}</div>
-                              ))}
+              <div key="settings" className="page-enter" style={{ maxWidth: 860 }}>
+                <Title level={4} style={{ margin: '0 0 14px' }}>系统设置</Title>
+                <Card>
+                  <Tabs
+                    activeKey={settingsTab}
+                    onChange={setSettingsTab}
+                    items={[
+                      {
+                        key: 'llm',
+                        label: <Space size={6}><Bot size={14} />精炼大模型</Space>,
+                        children: (
+                          <Space direction="vertical" style={{ width: '100%' }} size={16}>
+                            <Alert
+                              type="info"
+                              showIcon
+                              message="接入本机 Ollama 或任意 OpenAI 兼容模型（DeepSeek / Qwen / GPT）后，提炼质量会从规则摘录跃升为大模型深度复盘。"
+                            />
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <div>
+                                <Text strong>启用大模型精炼</Text>
+                                <div><Text type="secondary" style={{ fontSize: 12 }}>关闭或异常时自动回退至本地离线规则引擎</Text></div>
+                              </div>
+                              <Switch checked={llmEnabled} onChange={setLlmEnabled} checkedChildren="开启" unCheckedChildren="关闭" />
                             </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </section>
-            )}
-          </main>
-        </div>
-      </div>
+                            <Row gutter={14}>
+                              <Col xs={24} md={12}>
+                                <Text type="secondary" style={{ fontSize: 12 }}>接口地址（OpenAI 兼容 /v1）</Text>
+                                <Input style={{ marginTop: 4 }} value={llmBaseUrl} onChange={(e) => setLlmBaseUrl(e.target.value)} placeholder="http://127.0.0.1:11434/v1" />
+                              </Col>
+                              <Col xs={24} md={12}>
+                                <Text type="secondary" style={{ fontSize: 12 }}>模型名称</Text>
+                                <Input style={{ marginTop: 4 }} value={llmModel} onChange={(e) => setLlmModel(e.target.value)} placeholder="qwen2.5-coder:7b / deepseek-chat" />
+                              </Col>
+                            </Row>
+                            <div>
+                              <Text type="secondary" style={{ fontSize: 12 }}>API Key（本机 Ollama 可留空）{llmHasKey ? ' · 已保存' : ''}</Text>
+                              <Input.Password
+                                style={{ marginTop: 4 }}
+                                value={llmApiKey}
+                                onChange={(e) => setLlmApiKey(e.target.value)}
+                                placeholder={llmHasKey ? '已保存（留空保持不变）' : 'sk-...'}
+                              />
+                            </div>
+                            <Button type="primary" icon={<Check size={14} />} onClick={saveLlmConfig}>保存配置</Button>
+                          </Space>
+                        ),
+                      },
+                      {
+                        key: 'model',
+                        label: <Space size={6}><Cpu size={14} />语义搜索</Space>,
+                        children: (
+                          <Space direction="vertical" style={{ width: '100%' }} size={16}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <div>
+                                <Text strong>开启语义向量检索</Text>
+                                <div><Text type="secondary" style={{ fontSize: 12 }}>关闭后仅使用 FTS5 关键词 + 精确匹配，极致省资源</Text></div>
+                              </div>
+                              <Switch checked={embEnabled} onChange={setEmbEnabled} />
+                            </div>
+                            <Row gutter={14}>
+                              <Col xs={24} md={12}>
+                                <Text type="secondary" style={{ fontSize: 12 }}>向量模型来源</Text>
+                                <Select
+                                  style={{ width: '100%', marginTop: 4 }}
+                                  value={embProvider}
+                                  onChange={(p) => {
+                                    setEmbProvider(p);
+                                    if (p === 'builtin') setEmbDim(256);
+                                    if (p === 'onnx') { setEmbModel('bge-small-zh-v1.5'); setEmbDim(512); }
+                                    if (p === 'local-http') { setEmbModel('bge-m3'); setEmbDim(1024); }
+                                  }}
+                                  options={[
+                                    { value: 'builtin', label: '内置轻量向量（零依赖，默认）' },
+                                    { value: 'onnx', label: '离线 ONNX 小模型（BGE-small-zh）' },
+                                    { value: 'local-http', label: '本机 Ollama / vLLM 服务' },
+                                  ]}
+                                />
+                              </Col>
+                              <Col xs={12} md={6}>
+                                <Text type="secondary" style={{ fontSize: 12 }}>向量维度</Text>
+                                <InputNumber style={{ width: '100%', marginTop: 4 }} value={embDim} onChange={(v) => setEmbDim(v || 256)} />
+                              </Col>
+                              <Col xs={12} md={6}>
+                                <Text type="secondary" style={{ fontSize: 12 }}>空闲卸载（秒）</Text>
+                                <InputNumber style={{ width: '100%', marginTop: 4 }} value={embIdle} onChange={(v) => setEmbIdle(v || 600)} />
+                              </Col>
+                            </Row>
+                            {embProvider === 'local-http' && (
+                              <Row gutter={14}>
+                                <Col span={12}><Input value={embBaseUrl} onChange={(e) => setEmbBaseUrl(e.target.value)} addonBefore="地址" /></Col>
+                                <Col span={12}><Input value={embModel} onChange={(e) => setEmbModel(e.target.value)} addonBefore="模型" /></Col>
+                              </Row>
+                            )}
+                            {embProvider === 'onnx' && (
+                              <Row gutter={14}>
+                                <Col span={12}><Input value={embModelDir} onChange={(e) => setEmbModelDir(e.target.value)} addonBefore="目录" /></Col>
+                                <Col span={12}><Input value={embModel} onChange={(e) => setEmbModel(e.target.value)} addonBefore="标识" /></Col>
+                              </Row>
+                            )}
+                            <Space>
+                              <Button type="primary" onClick={saveEmbeddingConfig}>保存并热生效</Button>
+                              <Button onClick={async () => setEmbTestResult(await api('/embedding/test', { method: 'POST', body: JSON.stringify({}) }))}>测试速度</Button>
+                              <Button
+                                onClick={async () => {
+                                  const r = await api<any>('/index/rebuild', { method: 'POST' });
+                                  message.success(`已重建 ${r.rebuilt} 条记忆向量索引`);
+                                  loadEmbedding();
+                                }}
+                              >
+                                重建索引
+                              </Button>
+                            </Space>
+                            {embTestResult && (
+                              <Alert
+                                type={embTestResult.ok ? 'success' : 'error'}
+                                message={
+                                  embTestResult.ok
+                                    ? `推理正常 · ${embTestResult.dimension} 维 · 耗时 ${embTestResult.latencyMs?.toFixed(2)}ms`
+                                    : `推理失败：${embTestResult.error}`
+                                }
+                              />
+                            )}
+                            {embStatus && <Text type="secondary">已索引向量：{embStatus.indexedVectors ?? 0} 条 · 命名空间：{embStatus.worker?.namespace}</Text>}
+                          </Space>
+                        ),
+                      },
+                      {
+                        key: 'share',
+                        label: <Space size={6}><Share2 size={14} />团队分享</Space>,
+                        children: (
+                          <Space direction="vertical" style={{ width: '100%' }} size={14}>
+                            <Text type="secondary">将个人验证过的经验自动脱敏（清理密钥、邮箱、内网 IP）后提交至团队或仓库共享池。</Text>
+                            <Space.Compact style={{ width: '100%' }}>
+                              <Input value={promId} onChange={(e) => setPromId(e.target.value)} placeholder="记忆 ID（可从记忆详情抽屉一键带入）" />
+                              <Select
+                                value={promTarget}
+                                onChange={(v) => setPromTarget(v)}
+                                style={{ width: 150 }}
+                                options={[
+                                  { value: 'L2-Repo', label: '仓库共享池' },
+                                  { value: 'L2-Team', label: '团队共享池' },
+                                ]}
+                              />
+                              <Button onClick={async () => setPromPreview(await api('/promotions/preview', { method: 'POST', body: JSON.stringify({ memoryId: promId.trim(), targetPool: promTarget }) }))}>
+                                脱敏检查
+                              </Button>
+                              <Button
+                                type="primary"
+                                onClick={async () => {
+                                  await api('/promotions', { method: 'POST', body: JSON.stringify({ memoryId: promId.trim(), targetPool: promTarget }) });
+                                  message.success('已提交分享申请');
+                                  loadPromotions();
+                                }}
+                              >
+                                确认分享
+                              </Button>
+                            </Space.Compact>
+                            {promPreview && (
+                              <Alert
+                                type={promPreview.report?.eligible ? 'success' : 'warning'}
+                                message={promPreview.report?.eligible ? '满足分享门禁条件' : '尚不满足分享条件'}
+                                description={(promPreview.report?.reasons || []).join('；')}
+                              />
+                            )}
+                            {promotions.length > 0 && <Text type="secondary">历史分享记录：{promotions.length} 条</Text>}
+                          </Space>
+                        ),
+                      },
+                      {
+                        key: 'privacy',
+                        label: <Space size={6}><ShieldCheck size={14} />备份与诊断</Space>,
+                        children: (
+                          <Space direction="vertical" style={{ width: '100%' }} size={16}>
+                            <div>
+                              <Text strong style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                                <Database size={15} /> 本地数据主权与备份
+                              </Text>
+                              <Text type="secondary" style={{ display: 'block', marginBottom: 12 }}>
+                                所有原始会话和个人记忆默认只存储在你的本机 SQLite（{dashboard ? `${(dashboard.stats.dbSizeBytes / 1024).toFixed(1)} KB` : '-'}），绝不自动上传。
+                              </Text>
+                              <Space>
+                                <Button
+                                  type="primary"
+                                  icon={<Download size={14} />}
+                                  onClick={async () => {
+                                    const data = await api('/privacy/export');
+                                    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+                                    const a = document.createElement('a');
+                                    a.href = URL.createObjectURL(blob);
+                                    a.download = 'memoria-export.json';
+                                    a.click();
+                                    message.success('已导出 JSON 备份');
+                                  }}
+                                >
+                                  导出全部记忆 (JSON)
+                                </Button>
+                                <Popconfirm
+                                  title="确定清理 30 天前的临时事件日志？"
+                                  onConfirm={async () => {
+                                    const r = await api<any>('/privacy/purge-events', { method: 'POST', body: JSON.stringify({ olderThanDays: 30 }) });
+                                    message.success(`已清理 ${r.deleted} 条旧日志`);
+                                  }}
+                                >
+                                  <Button danger icon={<Trash2 size={14} />}>清理 30 天前临时日志</Button>
+                                </Popconfirm>
+                              </Space>
+                            </div>
 
-      {/* ==================== 右侧滑出式详情与编辑大抽屉（Slide-over Drawer） ==================== */}
-      <AnimatePresence>
-        {drawerMemId && drawerData?.memory && (
-          <>
-            <motion.div
-              className="drawer-backdrop"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={closeDrawer}
-            />
-            <motion.aside
-              className="drawer-panel"
-              initial={{ x: '100%' }}
-              animate={{ x: 0 }}
-              exit={{ x: '100%' }}
-              transition={{ type: 'spring', stiffness: 360, damping: 34 }}
-            >
-              <div className="drawer-header">
-                <div className="row" style={{ gap: 6 }}>
-                  <span className={`pill ${drawerData.memory.scope?.repoId ? 'p-repo' : 'p-personal'}`}>
-                    {drawerData.memory.scope?.repoId || '个人通用'}
-                  </span>
-                  <span className="pill p-green">{TYPE_LABEL[drawerData.memory.memoryType] || drawerData.memory.memoryType}</span>
-                  <span className="muted" style={{ fontSize: 12 }}>
-                    {TRUST_LABEL[drawerData.memory.trust] || drawerData.memory.trust} · v{drawerData.memory.version}
-                  </span>
-                </div>
-                <div className="row" style={{ gap: 6 }}>
-                  <button className="btn btn-secondary btn-sm" onClick={() => setDrawerEditMode((v) => !v)}>
-                    <Pencil size={13} /> {drawerEditMode ? '返回阅读' : '编辑'}
-                  </button>
-                  <button className="btn btn-secondary btn-sm" onClick={() => generateSkill(drawerData.memory.id)}>
-                    <FileCode2 size={13} /> 导出 Skill
-                  </button>
-                  <button className="btn btn-ghost btn-icon" onClick={closeDrawer}><X size={16} /></button>
-                </div>
+                            <Collapse
+                              items={[
+                                {
+                                  key: 'diag',
+                                  label: <Space size={6}><Wrench size={14} />高级：检索命中诊断（开发者排错用）</Space>,
+                                  children: (
+                                    <Space direction="vertical" style={{ width: '100%' }} size={10}>
+                                      <Space.Compact style={{ width: '100%' }}>
+                                        <Input value={diagQuery} onChange={(e) => setDiagQuery(e.target.value)} placeholder="输入测试问题..." />
+                                        <Select
+                                          value={diagRepo}
+                                          onChange={setDiagRepo}
+                                          style={{ width: 170 }}
+                                          options={[
+                                            { value: '', label: '不限定项目' },
+                                            ...repoGroups.repos.map(([repo]) => ({ value: repo, label: repo })),
+                                          ]}
+                                        />
+                                        <Button type="primary" onClick={runDiagSearch}>诊断</Button>
+                                      </Space.Compact>
+                                      {diagResult && (
+                                        <div>
+                                          <Text type="secondary">
+                                            耗时 {diagResult.latencyMs?.toFixed(1)}ms · 命中 {diagResult.items?.length || 0} 条 · 过滤 {diagResult.filtered?.length || 0} 条
+                                          </Text>
+                                          {(diagResult.filtered || []).map((f: any, idx: number) => (
+                                            <div key={idx} style={{ marginTop: 4, fontSize: 12.5 }}>
+                                              <Tag>{f.stage}</Tag> {f.title} — <Text type="secondary">{f.reason}</Text>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </Space>
+                                  ),
+                                },
+                              ]}
+                            />
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
+                </Card>
               </div>
+            )}
+          </div>
+        </Content>
+      </Layout>
 
-              <div className="drawer-body">
-                {!drawerEditMode ? (
-                  <>
-                    <h3 style={{ margin: 0, fontSize: 18, lineHeight: 1.4 }}>{drawerData.memory.title}</h3>
-
+      {/* ==================== 记忆详情 / 编辑 / 证据大抽屉（AntD Drawer + Tabs + Timeline） ==================== */}
+      <Drawer
+        open={!!drawerMemId && !!drawerData?.memory}
+        onClose={closeDrawer}
+        width={620}
+        title={
+          drawerData?.memory && (
+            <Space size={6} wrap>
+              <Tag bordered={false} color={drawerData.memory.scope?.repoId ? 'blue' : 'purple'}>
+                {drawerData.memory.scope?.repoId || '个人通用'}
+              </Tag>
+              <Tag bordered={false} color={(TYPE_META[drawerData.memory.memoryType] || { color: 'default' }).color}>
+                {(TYPE_META[drawerData.memory.memoryType] || { label: drawerData.memory.memoryType }).label}
+              </Tag>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {TRUST_LABEL[drawerData.memory.trust] || drawerData.memory.trust} · v{drawerData.memory.version}
+              </Text>
+            </Space>
+          )
+        }
+        extra={
+          drawerData?.memory && (
+            <Space>
+              <Button size="small" icon={<FileCode2 size={13} />} onClick={() => generateSkill(drawerData.memory.id)}>
+                导出 Skill
+              </Button>
+              <Popconfirm title="确定删除这条记忆？" onConfirm={() => handleDelete(drawerData.memory.id)}>
+                <Button size="small" danger icon={<Trash2 size={13} />} />
+              </Popconfirm>
+            </Space>
+          )
+        }
+      >
+        {drawerData?.memory && (
+          <Tabs
+            activeKey={drawerTab}
+            onChange={setDrawerTab}
+            items={[
+              {
+                key: 'read',
+                label: '详情阅读',
+                children: (
+                  <Space direction="vertical" style={{ width: '100%' }} size={14}>
+                    <Title level={5} style={{ margin: 0 }}>{drawerData.memory.title}</Title>
                     {drawerData.memory.problem && (
-                      <div className="detail-block b-problem">
+                      <div className={`detail-block ${blockTheme} b-problem`}>
                         <span className="detail-block-label">场景 / 问题</span>
                         <RichText text={drawerData.memory.problem} />
                       </div>
                     )}
                     {drawerData.memory.rootCause && (
-                      <div className="detail-block b-root">
+                      <div className={`detail-block ${blockTheme} b-root`}>
                         <span className="detail-block-label">根因分析</span>
                         <RichText text={drawerData.memory.rootCause} />
                       </div>
                     )}
                     {drawerData.memory.solution && (
-                      <div className="detail-block b-solution">
+                      <div className={`detail-block ${blockTheme} b-solution`}>
                         <span className="detail-block-label">结论 / 解法</span>
                         <RichText text={drawerData.memory.solution} />
                       </div>
                     )}
                     {drawerData.memory.antiPattern && (
-                      <div className="detail-block b-anti">
+                      <div className={`detail-block ${blockTheme} b-anti`}>
                         <span className="detail-block-label">避坑提醒</span>
                         <RichText text={drawerData.memory.antiPattern} />
                       </div>
                     )}
-
-                    <div className="row spread" style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                      <div className="row">
-                        <button className="btn btn-secondary btn-sm" onClick={() => handleFeedback(drawerData.memory.id, true)}>
-                          <ThumbsUp size={13} /> 有用 ({drawerData.memory.positiveFeedback || 0})
-                        </button>
-                        <button className="btn btn-secondary btn-sm" onClick={() => handleFeedback(drawerData.memory.id, false)}>
-                          <ThumbsDown size={13} /> 无用 ({drawerData.memory.negativeFeedback || 0})
-                        </button>
-                        <button
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => {
-                            setPromId(drawerData.memory.id);
-                            setPromTarget(drawerData.memory.scope?.repoId ? 'L2-Repo' : 'L2-Team');
-                            closeDrawer();
-                            setSettingsSub('share');
-                            setTab('settings');
-                          }}
-                        >
-                          <Share2 size={13} /> 分享给团队
-                        </button>
+                    <Divider style={{ margin: '8px 0' }} />
+                    <Space wrap>
+                      <Button icon={<ThumbsUp size={13} />} onClick={() => handleFeedback(drawerData.memory.id, true)}>
+                        有用 ({drawerData.memory.positiveFeedback || 0})
+                      </Button>
+                      <Button icon={<ThumbsDown size={13} />} onClick={() => handleFeedback(drawerData.memory.id, false)}>
+                        无用 ({drawerData.memory.negativeFeedback || 0})
+                      </Button>
+                      <Button icon={<Pencil size={13} />} onClick={() => setDrawerTab('edit')}>
+                        编辑内容
+                      </Button>
+                      <Button
+                        icon={<Share2 size={13} />}
+                        onClick={() => {
+                          setPromId(drawerData.memory.id);
+                          setPromTarget(drawerData.memory.scope?.repoId ? 'L2-Repo' : 'L2-Team');
+                          closeDrawer();
+                          setSettingsTab('share');
+                          setTab('settings');
+                        }}
+                      >
+                        分享给团队
+                      </Button>
+                    </Space>
+                  </Space>
+                ),
+              },
+              {
+                key: 'edit',
+                label: '在线编辑',
+                children: (
+                  <Space direction="vertical" style={{ width: '100%' }} size={12}>
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>标题</Text>
+                      <Input style={{ marginTop: 4 }} value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
+                    </div>
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>场景 / 问题</Text>
+                      <Input.TextArea style={{ marginTop: 4 }} rows={3} value={editProblem} onChange={(e) => setEditProblem(e.target.value)} />
+                    </div>
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>根因分析（可选）</Text>
+                      <Input style={{ marginTop: 4 }} value={editRootCause} onChange={(e) => setEditRootCause(e.target.value)} />
+                    </div>
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>结论 / 解法</Text>
+                      <Input.TextArea style={{ marginTop: 4 }} rows={4} value={editSolution} onChange={(e) => setEditSolution(e.target.value)} />
+                    </div>
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>避坑提醒（可选）</Text>
+                      <Input style={{ marginTop: 4 }} value={editAnti} onChange={(e) => setEditAnti(e.target.value)} />
+                    </div>
+                    <Button type="primary" icon={<Check size={14} />} onClick={() => saveEdit(drawerData.memory.id)}>
+                      保存修改
+                    </Button>
+                  </Space>
+                ),
+              },
+              {
+                key: 'history',
+                label: `证据与版本 (${(drawerData.evidence?.length || 0) + (drawerData.versions?.length || 0)})`,
+                children: (
+                  <Space direction="vertical" style={{ width: '100%' }} size={18}>
+                    <div>
+                      <Text strong style={{ display: 'block', marginBottom: 8 }}>补充工程验证证据</Text>
+                      <Space.Compact style={{ width: '100%' }}>
+                        <Select
+                          value={evType}
+                          onChange={setEvType}
+                          style={{ width: 100 }}
+                          options={[
+                            { value: 'CI', label: 'CI' },
+                            { value: 'PR', label: 'PR' },
+                            { value: 'REVIEW', label: 'Review' },
+                            { value: 'DTS', label: '缺陷单' },
+                          ]}
+                        />
+                        <Input value={evSourceId} onChange={(e) => setEvSourceId(e.target.value)} placeholder="编号如 PR-128" style={{ width: 140 }} />
+                        <Input value={evSummary} onChange={(e) => setEvSummary(e.target.value)} placeholder="说明" />
+                        <Button type="primary" onClick={() => submitEvidence(drawerData.memory.id)}>添加</Button>
+                      </Space.Compact>
+                      <div style={{ marginTop: 12 }}>
+                        {(drawerData.evidence || []).length === 0 ? (
+                          <Text type="secondary" style={{ fontSize: 12.5 }}>暂无验证记录</Text>
+                        ) : (
+                          (drawerData.evidence || []).map((ev: any) => (
+                            <div key={ev.id} style={{ marginBottom: 6 }}>
+                              <Tag color="green">{ev.sourceType}</Tag> <Text strong>{ev.sourceId}</Text> <Text type="secondary">{ev.summary}</Text>
+                            </div>
+                          ))
+                        )}
                       </div>
-                      <button className="btn btn-danger btn-sm" onClick={() => handleDelete(drawerData.memory.id)}>
-                        <Trash2 size={13} /> 删除
-                      </button>
                     </div>
 
-                    {/* 补充证据 + 记录 */}
-                    <div style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                      <strong style={{ fontSize: 13, display: 'block', marginBottom: 8 }}>验证证据 ({drawerData.evidence?.length || 0})</strong>
-                      <div className="row" style={{ marginBottom: 10 }}>
-                        <select value={evType} onChange={(e) => setEvType(e.target.value)} style={{ width: 96 }}>
-                          <option value="CI">CI</option>
-                          <option value="PR">PR</option>
-                          <option value="REVIEW">Review</option>
-                          <option value="DTS">缺陷单</option>
-                        </select>
-                        <input value={evSourceId} onChange={(e) => setEvSourceId(e.target.value)} placeholder="编号（如 PR-128）" style={{ width: 140 }} />
-                        <input value={evSummary} onChange={(e) => setEvSummary(e.target.value)} placeholder="说明" style={{ flex: 1 }} />
-                        <button className="btn btn-secondary btn-sm" onClick={() => submitEvidence(drawerData.memory.id)}>添加</button>
-                      </div>
-                      {(drawerData.evidence || []).map((ev: any) => (
-                        <div key={ev.id} style={{ fontSize: 12.5, marginBottom: 6 }}>
-                          <span className="pill p-green">{ev.sourceType}</span> <b>{ev.sourceId}</b> <span className="muted">{ev.summary}</span>
-                        </div>
-                      ))}
+                    <div>
+                      <Text strong style={{ display: 'block', marginBottom: 12 }}>版本演进时间线</Text>
+                      <Timeline
+                        items={(drawerData.versions || []).map((v: any) => ({
+                          color: 'purple',
+                          children: (
+                            <div>
+                              <Tag color="purple">v{v.version}</Tag> <Text>{v.body?.title || drawerData.memory.title}</Text>
+                              <div><Text type="secondary" style={{ fontSize: 11.5 }}>{String(v.changedAt || '').slice(0, 19).replace('T', ' ')}</Text></div>
+                            </div>
+                          ),
+                        }))}
+                      />
                     </div>
-
-                    {/* 版本历史 */}
-                    {(drawerData.versions || []).length > 0 && (
-                      <div style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                        <strong style={{ fontSize: 13, display: 'block', marginBottom: 8 }}>版本历史</strong>
-                        {(drawerData.versions || []).map((v: any, idx: number) => (
-                          <div key={idx} style={{ fontSize: 12.5, marginBottom: 5 }}>
-                            <span className="pill p-personal">v{v.version}</span> {v.body?.title}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div className="form-box">
-                    <label className="muted">标题</label>
-                    <input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
-                    <label className="muted">场景 / 问题</label>
-                    <textarea value={editProblem} onChange={(e) => setEditProblem(e.target.value)} />
-                    <label className="muted">根因（可选）</label>
-                    <input value={editRootCause} onChange={(e) => setEditRootCause(e.target.value)} />
-                    <label className="muted">结论 / 解法</label>
-                    <textarea value={editSolution} onChange={(e) => setEditSolution(e.target.value)} style={{ minHeight: 110 }} />
-                    <label className="muted">避坑提醒（可选）</label>
-                    <input value={editAnti} onChange={(e) => setEditAnti(e.target.value)} />
-                    <div className="row">
-                      <button className="btn btn-primary" onClick={() => saveEdit(drawerData.memory.id)}><Check size={14} /> 保存修改</button>
-                      <button className="btn btn-secondary" onClick={() => setDrawerEditMode(false)}>取消</button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </motion.aside>
-          </>
+                  </Space>
+                ),
+              },
+            ]}
+          />
         )}
-      </AnimatePresence>
+      </Drawer>
 
-      {/* ==================== 导出预览模态弹窗 ==================== */}
-      <AnimatePresence>
-        {exportPreview && (
-          <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setExportPreview(null)}>
-            <motion.div
-              className="modal-card"
-              initial={{ opacity: 0, scale: 0.96, y: 12 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 8 }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="row spread">
-                <strong style={{ fontSize: 15, display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <FileCode2 size={17} style={{ color: 'var(--orange)' }} /> {exportPreview.title}
-                </strong>
-                <div className="row">
-                  <button className="btn btn-secondary btn-sm" onClick={() => { navigator.clipboard.writeText(exportPreview.markdown); toast.success('已复制到剪贴板'); }}>
-                    <Copy size={13} /> 复制
-                  </button>
-                  <button className="btn btn-primary btn-sm" onClick={() => {
-                    const blob = new Blob([exportPreview.markdown], { type: 'text/markdown' });
-                    const a = document.createElement('a');
-                    a.href = URL.createObjectURL(blob);
-                    a.download = exportPreview.filename;
-                    a.click();
-                    toast.success(`已下载 ${exportPreview.filename}`);
-                  }}>
-                    <Download size={13} /> 下载
-                  </button>
-                  <button className="btn btn-ghost btn-icon" onClick={() => setExportPreview(null)}><X size={15} /></button>
-                </div>
-              </div>
-              <div className="modal-body"><pre>{exportPreview.markdown}</pre></div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </>
+      {/* 手动新建记忆弹窗 */}
+      <Modal
+        open={createModalOpen}
+        onCancel={() => setCreateModalOpen(false)}
+        onOk={handleCreate}
+        okText="保存记忆"
+        title="手动记录一条工程经验"
+        width={600}
+      >
+        <Space direction="vertical" style={{ width: '100%', marginTop: 10 }} size={12}>
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="一句话标题（如：Windows 下 subprocess 调 opencode 需用 shutil.which）" />
+          <Row gutter={12}>
+            <Col span={12}>
+              <Input value={repoId} onChange={(e) => setRepoId(e.target.value)} placeholder="所属项目（留空表示通用）" />
+            </Col>
+            <Col span={12}>
+              <Select
+                style={{ width: '100%' }}
+                value={memoryType}
+                onChange={setMemoryType}
+                options={[
+                  { value: 'EXPERIENCE', label: '经验总结' },
+                  { value: 'TROUBLESHOOTING', label: '排障避坑' },
+                  { value: 'CONSTRAINT', label: '强制规范' },
+                  { value: 'CONVENTION', label: '团队约定' },
+                  { value: 'PREFERENCE', label: '个人偏好' },
+                ]}
+              />
+            </Col>
+          </Row>
+          <Input value={errorCodes} onChange={(e) => setErrorCodes(e.target.value)} placeholder="关联报错码（可选，逗号分隔）" />
+          <Input.TextArea rows={3} value={problem} onChange={(e) => setProblem(e.target.value)} placeholder="遇到了什么问题 / 适用场景？" />
+          <Input.TextArea rows={4} value={solution} onChange={(e) => setSolution(e.target.value)} placeholder="最终解法 / 下次该怎么做？" />
+        </Space>
+      </Modal>
+
+      {/* 手动粘贴提炼弹窗 */}
+      <Modal
+        open={pasteModalOpen}
+        onCancel={() => setPasteModalOpen(false)}
+        onOk={extractPasteToInbox}
+        okText="提炼到收件箱"
+        title="粘贴一段对话或排障日志"
+        width={640}
+      >
+        <Space direction="vertical" style={{ width: '100%', marginTop: 10 }} size={12}>
+          <Row gutter={12}>
+            <Col span={12}><Input value={retroName} onChange={(e) => setRetroName(e.target.value)} placeholder="标题（可选）" /></Col>
+            <Col span={12}><Input value={retroRepo} onChange={(e) => setRetroRepo(e.target.value)} placeholder="所属项目（可选）" /></Col>
+          </Row>
+          <Input.TextArea
+            rows={7}
+            value={retroContent}
+            onChange={(e) => setRetroContent(e.target.value)}
+            placeholder="把任意聊天记录、终端报错和解决过程粘贴到这里..."
+          />
+        </Space>
+      </Modal>
+
+      {/* 导出预览弹窗（SKILL.md / AGENTS.md） */}
+      <Modal
+        open={!!exportPreview}
+        onCancel={() => setExportPreview(null)}
+        title={
+          <Space size={8}>
+            <FileCode2 size={17} style={{ color: '#f59e0b' }} />
+            <span>{exportPreview?.title}</span>
+          </Space>
+        }
+        width={820}
+        footer={[
+          <Button
+            key="copy"
+            icon={<Copy size={14} />}
+            onClick={() => {
+              if (!exportPreview) return;
+              navigator.clipboard.writeText(exportPreview.markdown);
+              message.success('已复制到剪贴板');
+            }}
+          >
+            复制内容
+          </Button>,
+          <Button
+            key="dl"
+            type="primary"
+            icon={<Download size={14} />}
+            onClick={() => {
+              if (!exportPreview) return;
+              const blob = new Blob([exportPreview.markdown], { type: 'text/markdown' });
+              const a = document.createElement('a');
+              a.href = URL.createObjectURL(blob);
+              a.download = exportPreview.filename;
+              a.click();
+              message.success(`已下载 ${exportPreview.filename}`);
+            }}
+          >
+            下载 {exportPreview?.filename}
+          </Button>,
+        ]}
+      >
+        <pre className={`code-viewer ${blockTheme}`}>{exportPreview?.markdown}</pre>
+      </Modal>
+    </Layout>
   );
 }
 
