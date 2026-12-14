@@ -29,9 +29,9 @@ use memoria_core::{
     MemoryUnit, Pool, VerificationStatus,
 };
 use memoria_distill::conflict::detect_near_conflicts;
-use memoria_distill::llm::{ActiveExtractor, LlmExtractor, LlmExtractorConfig};
+use memoria_distill::llm::{test_llm_connection, ActiveExtractor, LlmExtractor, LlmExtractorConfig};
 use memoria_distill::skill::synthesize_skill;
-use memoria_distill::transcript::distill_transcript;
+use memoria_distill::transcript::distill_transcript_with_optional_llm;
 use memoria_distill::{DistillOp, MemoryExtractor, RuleExtractor};
 use memoria_embedding::{EmbeddingConfig, EmbeddingWorker, HttpReranker, Reranker};
 use memoria_governance::{evaluate_promotion, PromotionPolicy, PromotionStage};
@@ -368,6 +368,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/activity", get(get_recent_activity))
         .route("/export/agents-md", post(export_agents_md))
         .route("/llm/config", get(get_llm_config).post(save_llm_config))
+        .route("/llm/test", post(test_llm_endpoint))
         .route("/promotions", get(list_promotions).post(create_promotion))
         .route("/promotions/preview", post(preview_promotion))
         .route("/sync/status", get(sync_status))
@@ -769,6 +770,7 @@ async fn scan_local_cli_sessions(
             roots.push(("Antigravity", home.join(".gemini").join("antigravity").join("brain"), true));
         }
         let existing = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
+        let active_llm = load_active_llm_config(&st2.store);
         let mut scanned_files = 0usize;
         let mut proposals_all = Vec::new();
         let mut created_all = Vec::new();
@@ -797,12 +799,13 @@ async fn scan_local_cli_sessions(
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| format!("scan-{}", &new_id()[..8]))
                 };
-                let (events, proposals) = distill_transcript(
+                let (events, proposals) = distill_transcript_with_optional_llm(
                     &content,
                     &st2.user_id,
                     &sid,
                     req.repo_id.as_deref(),
                     &existing,
+                    active_llm.as_ref(),
                 );
                 if req.commit {
                     for ev in &events {
@@ -852,15 +855,22 @@ async fn scan_local_cli_sessions(
                             .filter(|s| !s.is_empty())
                             .map(|s| s.to_string())
                     });
-                    let (events, mut proposals) = distill_transcript(
+                    let (events, mut proposals) = distill_transcript_with_optional_llm(
                         &transcript,
                         &st2.user_id,
                         &sid,
                         inferred_repo.as_deref(),
                         &existing,
+                        active_llm.as_ref(),
                     );
+                    let single_non_atomic = proposals.len() == 1
+                        && !proposals[0]
+                            .draft
+                            .tags
+                            .iter()
+                            .any(|t| t == "atomic" || t == "llm-distilled");
                     for p in &mut proposals {
-                        if !title.is_empty() && !title.starts_with("测试") {
+                        if single_non_atomic && !title.is_empty() && !title.starts_with("测试") {
                             p.draft.title = format!("OpenCode · {}", title);
                         }
                         if !p.draft.tags.iter().any(|t| t == "opencode") {
@@ -1483,12 +1493,14 @@ async fn import_session_transcript(
         .unwrap_or_else(|| format!("retro-{}", &new_id()[..8]));
     let out = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
         let existing = st2.store.list_memories(&st2.user_id, &MemoryFilter::default())?;
-        let (events, proposals) = distill_transcript(
+        let active_llm = load_active_llm_config(&st2.store);
+        let (events, proposals) = distill_transcript_with_optional_llm(
             &req.content,
             &st2.user_id,
             &session_id,
             req.repo_id.as_deref(),
             &existing,
+            active_llm.as_ref(),
         );
         let mut created = Vec::new();
         if req.commit {
@@ -1875,6 +1887,57 @@ struct SavedLlmConfig {
     base_url: String,
     model: String,
     api_key: String,
+}
+
+fn load_active_llm_config(store: &LocalStore) -> Option<LlmExtractorConfig> {
+    let saved: SavedLlmConfig = store
+        .get_meta("llm_config")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())?;
+    if !saved.enabled || saved.base_url.trim().is_empty() || saved.model.trim().is_empty() {
+        return None;
+    }
+    Some(LlmExtractorConfig {
+        base_url: saved.base_url.trim().to_string(),
+        model: saved.model.trim().to_string(),
+        api_key: (!saved.api_key.trim().is_empty()).then(|| saved.api_key.trim().to_string()),
+        timeout_secs: 30,
+    })
+}
+
+async fn test_llm_endpoint(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<SavedLlmConfig>,
+) -> impl IntoResponse {
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(String, f64), String> {
+        let mut api_key = req.api_key.trim().to_string();
+        if api_key.is_empty() {
+            if let Some(prev) = st2
+                .store
+                .get_meta("llm_config")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<SavedLlmConfig>(&s).ok())
+            {
+                api_key = prev.api_key;
+            }
+        }
+        let cfg = LlmExtractorConfig {
+            base_url: req.base_url.trim().to_string(),
+            model: req.model.trim().to_string(),
+            api_key: (!api_key.is_empty()).then_some(api_key),
+            timeout_secs: 15,
+        };
+        test_llm_connection(&cfg)
+    })
+    .await;
+    match res {
+        Ok(Ok((reply, ms))) => Json(json!({ "ok": true, "reply": reply, "latencyMs": ms })),
+        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
 }
 
 async fn get_llm_config(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {

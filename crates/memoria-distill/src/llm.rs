@@ -122,12 +122,222 @@ impl LlmExtractor {
 
 pub fn parse_json_proposal(raw: &str) -> Option<LlmProposalJson> {
     let trimmed = raw.trim();
-    let json_str = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .map(|s| s.trim_end_matches("```").trim())
-        .unwrap_or(trimmed);
+    let json_str = strip_code_fences(trimmed);
     serde_json::from_str(json_str).ok()
+}
+
+fn strip_code_fences(raw: &str) -> &str {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("```json") {
+        return rest.trim_end_matches("```").trim();
+    }
+    if let Some(rest) = t.strip_prefix("```") {
+        return rest.trim_end_matches("```").trim();
+    }
+    t
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AtomicMemoryItemJson {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub memory_type: String,
+    #[serde(default)]
+    pub problem: String,
+    #[serde(default)]
+    pub root_cause: Option<String>,
+    #[serde(default)]
+    pub solution: String,
+    #[serde(default)]
+    pub anti_pattern: Option<String>,
+    #[serde(default)]
+    pub error_codes: Vec<String>,
+    #[serde(default)]
+    pub tech_stack: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct AtomicMemoriesRespJson {
+    #[serde(default)]
+    memories: Vec<AtomicMemoryItemJson>,
+}
+
+pub fn parse_atomic_memories_json(raw: &str) -> Option<Vec<AtomicMemoryItemJson>> {
+    let cleaned = strip_code_fences(raw);
+    if let Ok(wrap) = serde_json::from_str::<AtomicMemoriesRespJson>(cleaned) {
+        return Some(wrap.memories);
+    }
+    // 兼容模型直接返回顶层 JSON 数组
+    if let Ok(arr) = serde_json::from_str::<Vec<AtomicMemoryItemJson>>(cleaned) {
+        return Some(arr);
+    }
+    // 尝试截取第一个 `{` 到最后一个 `}`
+    if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if s < e {
+            if let Ok(wrap) = serde_json::from_str::<AtomicMemoriesRespJson>(&cleaned[s..=e]) {
+                return Some(wrap.memories);
+            }
+        }
+    }
+    None
+}
+
+/// 两段式 Stage-2：将压缩后的高信号会话摘要发给任意 OpenAI 兼容 LLM，提炼 0~5 条原子级高纯度工程记忆。
+/// 若网络/格式失败返回 None（调用方自动回退到离线规则引擎）。
+pub fn distill_transcript_with_llm(
+    cfg: &LlmExtractorConfig,
+    compressed_digest: &str,
+    session_id: &str,
+    repo_id: Option<&str>,
+    existing: &[MemoryUnit],
+) -> Option<Vec<DistillProposal>> {
+    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() || compressed_digest.trim().len() < 40 {
+        return None;
+    }
+
+    let existing_titles: Vec<String> = existing
+        .iter()
+        .take(15)
+        .map(|m| format!("- {}", m.title))
+        .collect();
+
+    let sys_prompt = r#"你是「知微(Memoria)」高级工程记忆精炼专家。请从历史研发对话摘要中，提炼真正值得长期复用的「原子级工程记忆」。
+
+严格规则：
+1. 每条记忆必须只聚焦 1 个具体问题/避坑/工程方案（若一个会话解决了 3 个独立 bug，请拆成 3 条记忆；最多 5 条）。
+2. 宁缺毋滥！遇到以下情况必须返回 {"memories":[]}：
+   - 项目进度汇报/周报/迭代上线播报（如“第38次迭代已上线”）
+   - 一次性任务/分工/修图/闲聊/图片识别/探活测试
+   - 人为植入假错误测试修复流程
+   - 只有报错但没有具体修复方案
+3. 去语境重写：用精炼中文工程师口吻（每字段 1~2 句话），保留精准的文件名、函数名、报错码、参数值；严禁在不同字段重复粘贴同一句话。
+4. 仅输出严格 JSON：
+{"memories":[{"title":"15~32字精炼标题","memoryType":"TROUBLESHOOTING|EXPERIENCE|CONSTRAINT|CONVENTION","problem":"具体触发场景或报错现象","rootCause":"根本原因（无则null）","solution":"具体可执行的修复或工程做法","antiPattern":"反模式/绝对不要怎么做（无则null）","errorCodes":["可选错误码"],"techStack":["可选技术栈"]}]}"#;
+
+    let user_prompt = format!(
+        "## 所属项目\n{}\n\n## 已有记忆标题（避免重复提取）\n{}\n\n## 历史会话高信号摘要\n{}",
+        repo_id.unwrap_or("通用/未指定"),
+        if existing_titles.is_empty() {
+            "（无）".to_string()
+        } else {
+            existing_titles.join("\n")
+        },
+        compressed_digest
+    );
+
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout(Duration::from_secs(cfg.timeout_secs.max(25)))
+        .build();
+    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    if let Some(k) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {}", k.trim()));
+    }
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "temperature": 0.1,
+        "response_format": { "type": "json_object" },
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    let resp = req.send_json(body).ok()?;
+    let parsed: ChatResp = resp.into_json().ok()?;
+    let raw = &parsed.choices.first()?.message.content;
+    let items = parse_atomic_memories_json(raw)?;
+
+    let pool = if repo_id.is_some() { Pool::L1Repo } else { Pool::L1Personal };
+    let mut out = Vec::new();
+    for item in items.into_iter().take(5) {
+        let title = item.title.trim().to_string();
+        let problem = item.problem.trim().to_string();
+        let solution = item.solution.trim().to_string();
+        if title.chars().count() < 6 || problem.chars().count() < 8 || solution.chars().count() < 10 {
+            continue;
+        }
+        let mtype = match item.memory_type.to_ascii_uppercase().as_str() {
+            "TROUBLESHOOTING" => MemoryType::Troubleshooting,
+            "CONSTRAINT" => MemoryType::Constraint,
+            "CONVENTION" => MemoryType::Convention,
+            _ => MemoryType::Experience,
+        };
+        let root_cause = item
+            .root_cause
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != &solution && s != &problem);
+        let anti_pattern = item
+            .anti_pattern
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != &solution && s != &problem);
+        let draft = MemoryDraft {
+            pool: Some(pool),
+            memory_type: Some(mtype),
+            title,
+            problem,
+            root_cause,
+            solution,
+            anti_pattern,
+            tags: vec!["llm-distilled".into()],
+            repo_id: repo_id.map(|s| s.to_string()),
+            error_codes: item.error_codes,
+            tech_stack: item.tech_stack,
+            trust: Some(TrustLevel::Unverified),
+            source_kind: Some(SourceKind::Experience),
+            evidence_refs: vec![format!("session:{session_id}")],
+            state: Some(LifecycleState::Candidate),
+            ..Default::default()
+        };
+        let fingerprints = Fingerprints {
+            problem: content_hash(&draft.problem)[..16].to_string(),
+            root_cause: content_hash(draft.root_cause.as_deref().unwrap_or(""))[..16].to_string(),
+            solution: content_hash(&draft.solution)[..16].to_string(),
+        };
+        let (op, target, reason) = crate::decide_dedup(&draft, existing);
+        out.push(DistillProposal {
+            operation: op,
+            target_memory_id: target,
+            draft,
+            fingerprints,
+            confidence: 0.9,
+            reason,
+        });
+    }
+    Some(out)
+}
+
+/// 测试 OpenAI 兼容 LLM 连通性与响应延迟。
+pub fn test_llm_connection(cfg: &LlmExtractorConfig) -> Result<(String, f64), String> {
+    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        return Err("请先填写接口地址与模型名称".into());
+    }
+    let started = std::time::Instant::now();
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build();
+    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    if let Some(k) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {}", k.trim()));
+    }
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "max_tokens": 16,
+        "temperature": 0,
+        "messages": [{ "role": "user", "content": "Reply OK" }]
+    });
+    let resp = req.send_json(body).map_err(|e| format!("请求失败: {e}"))?;
+    let parsed: ChatResp = resp.into_json().map_err(|e| format!("响应解析失败: {e}"))?;
+    let reply = parsed
+        .choices
+        .first()
+        .map(|c| c.message.content.trim().to_string())
+        .unwrap_or_default();
+    Ok((reply, started.elapsed().as_secs_f64() * 1000.0))
 }
 
 impl MemoryExtractor for LlmExtractor {

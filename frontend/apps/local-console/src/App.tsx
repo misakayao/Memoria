@@ -274,6 +274,8 @@ function ConsoleShell({
   const [llmModel, setLlmModel] = useState('qwen2.5-coder:7b');
   const [llmApiKey, setLlmApiKey] = useState('');
   const [llmHasKey, setLlmHasKey] = useState(false);
+  const [llmTesting, setLlmTesting] = useState(false);
+  const [llmTestResult, setLlmTestResult] = useState<any>(null);
 
   const [embStatus, setEmbStatus] = useState<any>(null);
   const [embProvider, setEmbProvider] = useState('builtin');
@@ -718,6 +720,32 @@ function ConsoleShell({
       await loadLlmConfig();
     } catch (e: any) {
       message.error(e.message);
+    }
+  };
+
+  const testLlmConfig = async () => {
+    try {
+      setLlmTesting(true);
+      setLlmTestResult(null);
+      const r = await api<any>('/llm/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: true,
+          baseUrl: llmBaseUrl.trim(),
+          model: llmModel.trim(),
+          apiKey: llmApiKey.trim(),
+        }),
+      });
+      setLlmTestResult(r);
+      if (r.ok) {
+        message.success(`大模型连通正常（${r.latencyMs?.toFixed(0)}ms）`);
+      } else {
+        message.error(r.error || '连接失败');
+      }
+    } catch (e: any) {
+      message.error(e.message);
+    } finally {
+      setLlmTesting(false);
     }
   };
 
@@ -1428,7 +1456,21 @@ function ConsoleShell({
                                 placeholder={llmHasKey ? '已保存（留空保持不变）' : 'sk-...'}
                               />
                             </div>
-                            <Button type="primary" icon={<Check size={14} />} onClick={saveLlmConfig}>保存配置</Button>
+                            <Space>
+                              <Button type="primary" icon={<Check size={14} />} onClick={saveLlmConfig}>保存配置</Button>
+                              <Button loading={llmTesting} onClick={testLlmConfig}>测试大模型连通性</Button>
+                            </Space>
+                            {llmTestResult && (
+                              <Alert
+                                type={llmTestResult.ok ? 'success' : 'error'}
+                                showIcon
+                                message={
+                                  llmTestResult.ok
+                                    ? `连接成功 · 延迟 ${llmTestResult.latencyMs?.toFixed(0)}ms · 返回：${llmTestResult.reply}`
+                                    : `连接失败：${llmTestResult.error}`
+                                }
+                              />
+                            )}
                           </Space>
                         ),
                       },

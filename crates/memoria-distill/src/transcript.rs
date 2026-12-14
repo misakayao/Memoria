@@ -13,15 +13,30 @@ use memoria_core::{
 };
 use serde_json::{json, Value};
 
+use crate::llm::{distill_transcript_with_llm, LlmExtractorConfig};
 use crate::{decide_dedup, DistillProposal, Fingerprints, MemoryExtractor, RuleExtractor};
 
-/// 解析任意历史会话文本，返回转换后的 L0 事件与候选记忆提议。
+/// 解析任意历史会话文本，返回转换后的 L0 事件与候选记忆提议（纯离线模式）。
 pub fn distill_transcript(
     raw: &str,
     user_id: &str,
     session_id: &str,
     repo_id: Option<&str>,
     existing: &[MemoryUnit],
+) -> (Vec<AgentEvent>, Vec<DistillProposal>) {
+    distill_transcript_with_optional_llm(raw, user_id, session_id, repo_id, existing, None)
+}
+
+/// 两段式历史会话提炼：
+/// - Stage 1：本地流式解析 + 降噪 + 一次性周报/修图/测试拦截 + 高信号摘要压缩；
+/// - Stage 2：若配置了 LLM 则调用大模型提炼 0~5 条原子级记忆（失败自动回退离线原子引擎）。
+pub fn distill_transcript_with_optional_llm(
+    raw: &str,
+    user_id: &str,
+    session_id: &str,
+    repo_id: Option<&str>,
+    existing: &[MemoryUnit],
+    llm_cfg: Option<&LlmExtractorConfig>,
 ) -> (Vec<AgentEvent>, Vec<DistillProposal>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -36,19 +51,20 @@ pub fn distill_transcript(
         }
     }
 
-    // 格式 2：Claude Code / 通用 JSONL 会话
+    // 格式 2：Claude Code / CodeAgentCLI / Codex / Antigravity JSONL 会话
     if trimmed.lines().next().map(|l| l.trim_start().starts_with('{')).unwrap_or(false) {
         let (events, turns) = parse_jsonl_turns(trimmed, user_id, session_id, repo_id);
-        let mut props = RuleExtractor::new().extract(&events, existing);
-        if props.is_empty() && !turns.is_empty() {
+        let props = if !turns.is_empty() {
             let combined = turns.join("\n\n");
-            props = extract_from_conversation(&combined, session_id, repo_id, existing);
-        }
+            distill_conversation_text(&combined, session_id, repo_id, existing, llm_cfg)
+        } else {
+            RuleExtractor::new().extract(&events, existing)
+        };
         return (events, props);
     }
 
     // 格式 3：自由格式 Markdown / 纯文本对话或排障日志
-    let props = extract_from_conversation(trimmed, session_id, repo_id, existing);
+    let props = distill_conversation_text(trimmed, session_id, repo_id, existing, llm_cfg);
     let ev = AgentEvent {
         event_id: new_id(),
         user_id: user_id.to_string(),
@@ -62,6 +78,38 @@ pub fn distill_transcript(
         payload: json!({ "source": "transcript-import", "chars": trimmed.len() }),
     };
     (vec![ev], props)
+}
+
+fn distill_conversation_text(
+    text: &str,
+    session_id: &str,
+    repo_id: Option<&str>,
+    existing: &[MemoryUnit],
+    llm_cfg: Option<&LlmExtractorConfig>,
+) -> Vec<DistillProposal> {
+    // Stage 1：会话级价值粗筛（直接拦截进度周报、修图闲聊、人为注错测试）
+    if is_non_reusable_session(text) {
+        return Vec::new();
+    }
+
+    // Stage 2A：如果用户配置了精炼大模型，压缩高信号摘要后交由 LLM 输出 0~5 条原子记忆
+    if let Some(cfg) = llm_cfg {
+        let digest = build_compressed_digest(text, 5500);
+        if let Some(llm_props) =
+            distill_transcript_with_llm(cfg, &digest, session_id, repo_id, existing)
+        {
+            return llm_props;
+        }
+    }
+
+    // Stage 2B：离线原子规则引擎
+    // 优先拆分结构化编号总结（如 “1. **xxx** — 原因... 改用...”），拆成多条精准原子记忆
+    let atomic = extract_atomic_bullet_memories(text, session_id, repo_id, existing);
+    if !atomic.is_empty() {
+        return atomic;
+    }
+
+    extract_from_conversation(text, session_id, repo_id, existing)
 }
 
 fn parse_jsonl_turns(
@@ -297,11 +345,250 @@ fn extract_text_from_json_entry(v: &Value) -> String {
     String::new()
 }
 
+/// 识别整段会话是否属于无长期工程复用价值的非工程内容：
+/// - 迭代周报 / 进度播报（如“第38次迭代已上线”“网页和APK同步更新”）
+/// - 人为注错测试（如“被注入了一个伪造的函数体”“植入一个类型错误来测试修复循环”）
+/// - 非工程类个人修图对话（如“佳能 CR2”“哈苏风格”“裙摆的暗部”）
+fn is_non_reusable_session(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let status_hits = [
+        "次迭代已完成",
+        "网页和apk同步更新",
+        "累计38/100",
+        "下一课“",
+        "已上线，网页和",
+        "完整副本回滚验证均通过",
+    ]
+    .iter()
+    .filter(|k| low.contains(*k))
+    .count();
+    if status_hits >= 2 {
+        return true;
+    }
+
+    let photo_hits = [
+        "佳能 cr2",
+        "日落逆光照片",
+        "哈苏风格",
+        "棕榈树的暗部",
+        "裙摆的暗部",
+        "ultra hdr 成片",
+        "图片显示的是一个",
+        "桌面截图",
+        "图片里有什么",
+    ]
+    .iter()
+    .filter(|k| low.contains(*k))
+    .count();
+    if photo_hits >= 2 {
+        return true;
+    }
+
+    // 仅测试人为植入假错误的 smoke test 会话
+    if (low.contains("被注入了一个伪造的函数体") || low.contains("undefined_thing("))
+        && !low.contains("致命 bug")
+    {
+        return true;
+    }
+    false
+}
+
+/// 将长对话压缩成适合送给 Stage-2 LLM 的高信号摘要（首部诉求 + 尾部高信号结论，上限 max_chars）。
+fn build_compressed_digest(text: &str, max_chars: usize) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_noise_or_chatter(l) && !is_markdown_table_line(l))
+        .map(|l| l.to_string())
+        .collect();
+    if lines.is_empty() {
+        return truncate(text, max_chars);
+    }
+    let mut out = String::new();
+    let head_budget = max_chars / 3;
+    for l in lines.iter().take(12) {
+        if out.chars().count() + l.chars().count() > head_budget {
+            break;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    let mut tail_picked = Vec::new();
+    let tail_budget = max_chars.saturating_sub(out.chars().count());
+    let mut tail_len = 0usize;
+    for l in lines.iter().skip(12).rev() {
+        let c = l.chars().count() + 1;
+        if tail_len + c > tail_budget {
+            break;
+        }
+        tail_picked.push(l.as_str());
+        tail_len += c;
+    }
+    tail_picked.reverse();
+    if !tail_picked.is_empty() {
+        out.push_str("\n--- 关键结论与修复 ---\n");
+        for l in tail_picked {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 离线原子拆分器：识别 Assistant 总结里的结构化编号清单（如 `1. **xxx** — 原因。改用 yyy。`），
+/// 将每一项带具体修复动作的条目拆成独立的原子级记忆，避免“一会话一大杂烩”。
+fn extract_atomic_bullet_memories(
+    text: &str,
+    session_id: &str,
+    repo_id: Option<&str>,
+    existing: &[MemoryUnit],
+) -> Vec<DistillProposal> {
+    let mut out = Vec::new();
+    let mut seen_titles = std::collections::HashSet::new();
+
+    // 按行扫描（同时兼容 `Assistant:` 块内以换行或编号分段的内容）
+    for raw_line in text.lines() {
+        let cleaned_line = strip_prefix_label(raw_line.trim());
+        let line = cleaned_line.trim();
+        if line.chars().count() < 24 || is_noise_or_chatter(line) || is_markdown_table_line(line) {
+            continue;
+        }
+        // 识别形如 `1. **标题** — 详情` 或 `- **标题**：详情` 的结构化条目
+        let Some(rest) = strip_numbered_or_bullet_prefix(line) else { continue };
+        if !rest.starts_with("**") {
+            continue;
+        }
+        let Some(end_bold) = rest[2..].find("**") else { continue };
+        let item_title = rest[2..2 + end_bold].replace('`', "").trim().to_string();
+        if item_title.chars().count() < 4 || item_title.chars().count() > 64 {
+            continue;
+        }
+        let after_bold = rest[4 + end_bold..]
+            .trim()
+            .trim_start_matches(['—', '–', '-', '：', ':'])
+            .trim();
+        if after_bold.chars().count() < 16 || is_system_prompt_boilerplate(after_bold) {
+            continue;
+        }
+
+        // 必须包含明确的工程修复动作或规范结论才算原子记忆（过滤纯背景介绍条目）
+        let low = after_bold.to_lowercase();
+        let has_action = [
+            "改用", "改为", "替换为", "改走", "通过", "使用", "避免", "禁止", "确保", "增加",
+            "添加", "恢复", "修复", "按", "门控", "switch to", "use ", "replace ", "fix ",
+        ]
+        .iter()
+        .any(|k| low.contains(k));
+        if !has_action {
+            continue;
+        }
+
+        let norm_title = item_title.to_lowercase();
+        if !seen_titles.insert(norm_title) {
+            continue;
+        }
+
+        let (cause_part, solution_part) = split_cause_and_fix(after_bold);
+        let codes = extract_error_codes(line);
+        let syms = extract_symbols(line);
+        let pool = if repo_id.is_some() { Pool::L1Repo } else { Pool::L1Personal };
+        let is_bug = !codes.is_empty()
+            || low.contains("报")
+            || low.contains("错")
+            || low.contains("漏")
+            || low.contains("超")
+            || low.contains("bug")
+            || low.contains("error")
+            || low.contains("fail");
+
+        let problem_text = truncate(&item_title, 180);
+        let root_cause_text = (!cause_part.is_empty()
+            && cause_part != solution_part
+            && cause_part != item_title)
+            .then(|| truncate(&cause_part, 240));
+        let draft = MemoryDraft {
+            pool: Some(pool),
+            memory_type: Some(if is_bug {
+                MemoryType::Troubleshooting
+            } else {
+                MemoryType::Experience
+            }),
+            title: item_title,
+            problem: problem_text,
+            root_cause: root_cause_text,
+            solution: truncate(
+                if solution_part.is_empty() { after_bold } else { &solution_part },
+                360,
+            ),
+            anti_pattern: None,
+            applicability: Vec::new(),
+            limitations: Vec::new(),
+            tags: vec!["session-distilled".into(), "atomic".into()],
+            repo_id: repo_id.map(|s| s.to_string()),
+            path_globs: Vec::new(),
+            symbols: syms,
+            error_codes: codes,
+            tech_stack: Vec::new(),
+            trust: Some(TrustLevel::Observed),
+            priority: None,
+            source_kind: Some(SourceKind::Case),
+            evidence_refs: vec![format!("session:{session_id}")],
+            state: Some(LifecycleState::Candidate),
+        };
+        let fingerprints = Fingerprints {
+            problem: content_hash(&draft.problem)[..16].to_string(),
+            root_cause: content_hash(draft.root_cause.as_deref().unwrap_or(""))[..16].to_string(),
+            solution: content_hash(&draft.solution)[..16].to_string(),
+        };
+        let (op, target, reason) = decide_dedup(&draft, existing);
+        out.push(DistillProposal {
+            operation: op,
+            target_memory_id: target,
+            draft,
+            fingerprints,
+            confidence: 0.86,
+            reason,
+        });
+        if out.len() >= 5 {
+            break;
+        }
+    }
+    out
+}
+
+fn strip_numbered_or_bullet_prefix(s: &str) -> Option<&str> {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+        return Some(rest.trim());
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && (bytes[i] == b'.' || bytes[i] == b')') {
+        return Some(t[i + 1..].trim());
+    }
+    None
+}
+
+/// 将单条总结拆成“问题/根因前半句”与“具体修复后半句”，避免两字段重复。
+fn split_cause_and_fix(body: &str) -> (String, String) {
+    for sep in ["。改用", "。改为", "。改走", "。通过", "。使用", "。修复", "，改用", "，改为", "，改走", ", 改用", ", 改为", ". Use ", ". Switch to "] {
+        if let Some(idx) = body.find(sep) {
+            let left = body[..idx].trim().trim_end_matches(['。', '，', ',', '；']).to_string();
+            let right_raw = body[idx..].trim_start_matches(['。', '，', ',', '.', ' ']).trim();
+            return (left, right_raw.to_string());
+        }
+    }
+    (String::new(), body.trim().to_string())
+}
+
 /// 从对话/排障日志中提炼结构化问题、根因、解法、反模式与错误码。
 /// 核心策略：
-/// 1. 过滤过程性废话（"我先查看..." / "Let me check..." / 寒暄 / 斜杠命令模板）；
-/// 2. Problem 取前部高信号用户诉求；RootCause / Solution / AntiPattern 按工程信号密度+尾优先打分；
-/// 3. 价值门禁（Value Gate）：若会话无明确工程结论/修复/方案，宁缺毋滥返回空，绝不强行凑数。
+/// 1. 过滤过程性废话、Markdown 表格、系统 Prompt 套话与未完结冒号引导句；
+/// 2. 严格字段互斥去重（同一句话绝不重复出现在 Problem / RootCause / Solution / AntiPattern 中）；
+/// 3. 价值门禁（Value Gate）：无明确可执行结论时宁缺毋滥返回空。
 fn extract_from_conversation(
     text: &str,
     session_id: &str,
@@ -311,38 +598,41 @@ fn extract_from_conversation(
     let error_codes = extract_error_codes(text);
     let symbols = extract_symbols(text);
 
-    // 拆分为带角色和位置索引的语义片段
     let mut user_segments: Vec<(usize, String)> = Vec::new();
     let mut assistant_segments: Vec<(usize, String)> = Vec::new();
     let mut plain_segments: Vec<(usize, String)> = Vec::new();
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
-        if line.len() < 8 {
+        if line.len() < 8 || is_markdown_table_line(line) {
             continue;
         }
         let lower = line.to_lowercase();
         if lower.starts_with("user:") {
-            let clean = strip_prefix_label(line);
-            if !is_noise_or_chatter(&clean) {
+            let clean = sanitize_sentence(&strip_prefix_label(line));
+            if !clean.is_empty() && !is_noise_or_chatter(&clean) {
                 user_segments.push((idx, clean));
             }
         } else if lower.starts_with("assistant:") {
             let clean = strip_prefix_label(line);
-            // Assistant 回复常包含多条要点，按句/markdown 小节拆分以便精准评分
             for sub in split_meaningful_chunks(&clean) {
-                if !is_noise_or_chatter(&sub) {
-                    assistant_segments.push((idx, sub));
+                let s = sanitize_sentence(&sub);
+                if !s.is_empty() && !is_noise_or_chatter(&s) {
+                    assistant_segments.push((idx, s));
                 }
             }
-        } else if !is_noise_or_chatter(line) {
-            plain_segments.push((idx, line.to_string()));
+        } else {
+            let s = sanitize_sentence(line);
+            if !s.is_empty() && !is_noise_or_chatter(&s) {
+                plain_segments.push((idx, s));
+            }
         }
     }
 
     let total_lines = text.lines().count().max(1);
+    let mut used: Vec<String> = Vec::new();
 
-    // 1) 提取 Problem：优先从用户首条真实诉求或带问题关键词的句子提取
+    // 1) 提取 Problem（最多 1~2 句，排除过程叙述与模板）
     let mut problem_candidates: Vec<(i32, String)> = Vec::new();
     for (i, (pos, seg)) in user_segments.iter().enumerate() {
         let mut score = 2;
@@ -361,14 +651,14 @@ fn extract_from_conversation(
         problem_candidates.push((score, seg.clone()));
     }
     for (_, seg) in &plain_segments {
-        if has_problem_signal(seg) {
-            problem_candidates.push((5, seg.clone()));
+        if has_problem_signal(seg) && !seg.starts_with("根因") {
+            problem_candidates.push((5, strip_prefix_label(seg)));
         }
     }
     problem_candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    let problem_lines: Vec<String> = dedup_take(&problem_candidates, 2);
+    let problem_lines = dedup_take_exclusive(&problem_candidates, 1, &mut used);
 
-    // 2) 提取 Solution：尾优先 + 工程信息密度打分（跳过纯过程叙述）
+    // 2) 提取 Solution（尾优先 + 工程信息密度打分，必须含具体动作/结论，绝不复用 Problem）
     let mut solution_candidates: Vec<(i32, String)> = Vec::new();
     let pool_for_sol: Vec<(usize, String)> = if !assistant_segments.is_empty() {
         assistant_segments.clone()
@@ -376,36 +666,49 @@ fn extract_from_conversation(
         plain_segments.clone()
     };
     for (pos, seg) in &pool_for_sol {
+        if ends_with_dangling_colon(seg) {
+            continue;
+        }
         let sig = score_solution_signal(seg, *pos, total_lines);
-        if sig >= 4 {
-            solution_candidates.push((sig, seg.clone()));
+        if sig >= 5 {
+            solution_candidates.push((sig, strip_prefix_label(seg)));
         }
     }
     solution_candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    let solution_lines: Vec<String> = dedup_take(&solution_candidates, 3);
+    let solution_lines = dedup_take_exclusive(&solution_candidates, 2, &mut used);
 
-    // 3) 提取 RootCause & AntiPattern（同时扫描 assistant 与 plain 段落，保留显式“根因：”标签）
+    // 3) 提取 RootCause（严格互斥：不与已选的 Problem / Solution 重复）
     let mut root_candidates: Vec<(i32, String)> = Vec::new();
-    let mut anti_candidates: Vec<(i32, String)> = Vec::new();
     for (pos, seg) in pool_for_sol
         .iter()
         .chain(plain_segments.iter())
         .chain(user_segments.iter())
     {
+        if ends_with_dangling_colon(seg) {
+            continue;
+        }
         if has_root_cause_signal(seg) {
             let tail_bonus = if *pos >= total_lines / 2 { 2 } else { 0 };
             root_candidates.push((5 + tail_bonus, strip_prefix_label(seg)));
+        }
+    }
+    root_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let root_cause_lines = dedup_take_exclusive(&root_candidates, 1, &mut used);
+
+    // 4) 提取 AntiPattern（严格互斥 + 过滤系统 Prompt 套话）
+    let mut anti_candidates: Vec<(i32, String)> = Vec::new();
+    for (_, seg) in pool_for_sol.iter().chain(plain_segments.iter()) {
+        if ends_with_dangling_colon(seg) || is_system_prompt_boilerplate(seg) {
+            continue;
         }
         if has_anti_pattern_signal(seg) {
             anti_candidates.push((5, strip_prefix_label(seg)));
         }
     }
-    root_candidates.sort_by(|a, b| b.0.cmp(&a.0));
     anti_candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    let root_cause_lines = dedup_take(&root_candidates, 2);
-    let anti_lines = dedup_take(&anti_candidates, 1);
+    let anti_lines = dedup_take_exclusive(&anti_candidates, 1, &mut used);
 
-    // 4) 价值门禁（Value Gate）：必须有至少 1 条高信号 Solution，且存在明确问题或错误码
+    // 5) 价值门禁（Value Gate）
     let top_sol_score = solution_candidates.first().map(|(s, _)| *s).unwrap_or(0);
     if solution_lines.is_empty() || top_sol_score < 5 {
         return Vec::new();
@@ -422,11 +725,7 @@ fn extract_from_conversation(
     } else {
         problem_lines.join("；")
     };
-    let solution = solution_lines
-        .iter()
-        .map(|s| strip_prefix_label(s))
-        .collect::<Vec<_>>()
-        .join("；");
+    let solution = solution_lines.join("；");
     let root_cause = (!root_cause_lines.is_empty()).then(|| root_cause_lines.join("；"));
     let anti_pattern = anti_lines.into_iter().next().map(|s| truncate(&s, 220));
 
@@ -449,9 +748,9 @@ fn extract_from_conversation(
             MemoryType::Experience
         }),
         title,
-        problem: truncate(&problem, 320),
-        root_cause: root_cause.map(|r| truncate(&r, 280)),
-        solution: truncate(&solution, 520),
+        problem: truncate(&problem, 300),
+        root_cause: root_cause.map(|r| truncate(&r, 260)),
+        solution: truncate(&solution, 460),
         anti_pattern,
         applicability: Vec::new(),
         limitations: Vec::new(),
@@ -623,19 +922,70 @@ fn score_solution_signal(s: &str, pos: usize, total_lines: usize) -> i32 {
     score
 }
 
-fn dedup_take(sorted: &[(i32, String)], limit: usize) -> Vec<String> {
+fn is_markdown_table_line(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with('|') && t.ends_with('|') && t.matches('|').count() >= 3
+}
+
+fn ends_with_dangling_colon(s: &str) -> bool {
+    let t = s.trim();
+    t.ends_with('：') || t.ends_with(':')
+}
+
+fn is_system_prompt_boilerplate(s: &str) -> bool {
+    let low = s.to_lowercase();
+    low.contains("do not proceed without understanding")
+        || low.contains("important**: do not")
+        || low.contains("you are an ai")
+        || low.contains("【跨文件上下文】")
+        || low.contains("已迁移的 c→rust 符号映射")
+}
+
+fn sanitize_sentence(s: &str) -> String {
+    let t = s.trim().trim_start_matches(['-', '*', '•', '#']).trim();
+    if is_markdown_table_line(t) || is_system_prompt_boilerplate(t) {
+        return String::new();
+    }
+    t.to_string()
+}
+
+fn dedup_take_exclusive(
+    sorted: &[(i32, String)],
+    limit: usize,
+    global_used: &mut Vec<String>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (_, item) in sorted {
         let norm = item.trim();
-        if out.iter().any(|existing| existing == norm || existing.contains(norm) || norm.contains(existing.as_str())) {
+        if norm.is_empty() {
             continue;
         }
+        let dup = global_used.iter().any(|existing| {
+            existing == norm
+                || existing.contains(norm)
+                || norm.contains(existing.as_str())
+                || token_overlap_ratio(existing, norm) >= 0.72
+        });
+        if dup {
+            continue;
+        }
+        global_used.push(norm.to_string());
         out.push(norm.to_string());
         if out.len() >= limit {
             break;
         }
     }
     out
+}
+
+fn token_overlap_ratio(a: &str, b: &str) -> f64 {
+    let sa: std::collections::HashSet<char> = a.chars().filter(|c| !c.is_whitespace()).collect();
+    let sb: std::collections::HashSet<char> = b.chars().filter(|c| !c.is_whitespace()).collect();
+    if sa.is_empty() || sb.is_empty() {
+        return 0.0;
+    }
+    let inter = sa.intersection(&sb).count() as f64;
+    inter / (sa.len().min(sb.len()) as f64)
 }
 
 fn clean_antigravity_user_input(raw: &str) -> String {
@@ -782,5 +1132,52 @@ Assistant: 解决方案：在第一次使用时改为 session_id.clone() 即可�
         assert!(props[0].draft.error_codes.contains(&"E0382".to_string()));
         assert!(!props[0].draft.problem.contains("子代理噪音"));
         assert!(!props[0].draft.solution.contains("internal thought"));
+    }
+
+    #[test]
+    fn extracts_multiple_atomic_memories_from_numbered_bug_list() {
+        let log = r#"
+User: 基于你写的 harness 工程验证效果和调优
+Assistant: 验证 + 调优完成，修复了以下致命问题：
+1. **`agent.py` Windows 找不到 opencode** — npm 装的是 `.CMD` shim，`subprocess` 直接传 `"opencode"` 报 `FileNotFoundError`。改用 `shutil.which` 解析。
+2. **prompt 超命令行长度限制** — `fdb_kvdb.c`(69KB) 作为 CLI 参数会超 Windows 32KB 上限，改走 `stdin` 传入。
+3. **`heal.py` 错误提取漏首错** — 原取尾部 8000 字符会漏掉散布在输出中的首错根因。改为 `extract_errors` 按 `error[...]` 块提取。
+"#;
+        let (_, props) = distill_transcript(log, "u1", "s-harness", Some("2-2"), &[]);
+        assert_eq!(props.len(), 3);
+        assert!(props[0].draft.title.contains("agent.py"));
+        assert!(props[0].draft.solution.contains("shutil.which"));
+        assert!(props[1].draft.solution.contains("stdin"));
+        assert!(props[2].draft.solution.contains("extract_errors"));
+    }
+
+    #[test]
+    fn rejects_status_report_and_photo_editing_sessions() {
+        let status = "User: 更新进度\nAssistant: 第38次迭代已完成验收并记录：1.40.0已上线，网页和APK同步更新。完整副本回滚验证均通过；累计38/100。";
+        let (_, p1) = distill_transcript(status, "u1", "s-status", None, &[]);
+        assert!(p1.is_empty());
+
+        let photo = "User: 帮我把佳能 CR2 日落逆光照片调成哈苏风格\nAssistant: 82 张日落逆光照片已全部导出为 Ultra HDR 成片，保留了棕榈树的暗部和裙摆的暗部。";
+        let (_, p2) = distill_transcript(photo, "u1", "s-photo", None, &[]);
+        assert!(p2.is_empty());
+    }
+
+    #[test]
+    fn never_duplicates_sentence_across_fields() {
+        let log = r#"
+User: 前端看不到 opencodeSessionId 变化
+Assistant: 找到根因了，`useDaemonClient.ts` 中事件驱动的拓扑更新会覆盖掉 `opencodeSessionId`。
+Assistant: 解决方案：在合并节点拓扑更新时保留已有的 `opencodeSessionId` 字段，避免被空字段覆盖。
+Assistant: **IMPORTANT**: Do NOT proceed without understanding what the user wants to build.
+"#;
+        let (_, props) = distill_transcript(log, "u1", "s-dedup", Some("GraphFlow"), &[]);
+        assert_eq!(props.len(), 1);
+        let d = &props[0].draft;
+        assert_ne!(d.root_cause.as_deref(), Some(d.solution.as_str()));
+        assert!(d
+            .anti_pattern
+            .as_deref()
+            .map(|a| !a.contains("Do NOT proceed"))
+            .unwrap_or(true));
     }
 }

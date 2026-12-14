@@ -41,6 +41,7 @@ pub struct CaseRecord {
     pub repo_id: Option<String>,
     pub failure_summary: String,
     pub changed_files: Vec<String>,
+    pub solution_hint: Option<String>,
     pub error_codes: Vec<String>,
     pub symbols: Vec<String>,
     pub verified_by_pass: bool,
@@ -124,6 +125,10 @@ impl RuleExtractor {
                                     repo_id: ev.repo_id.clone(),
                                     failure_summary,
                                     changed_files: changed_files.clone(),
+                                    solution_hint: ev
+                                        .payload_str("solution")
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty()),
                                     error_codes,
                                     symbols: symbols.clone(),
                                     verified_by_pass: true,
@@ -170,6 +175,11 @@ impl RuleExtractor {
                             .payload_str("path")
                             .map(|p| vec![p.to_string()])
                             .unwrap_or_default(),
+                        solution_hint: ev
+                            .payload_str("solution")
+                            .or_else(|| ev.payload_str("fix"))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
                         error_codes: codes,
                         symbols: Vec::new(),
                         verified_by_pass: true,
@@ -191,18 +201,23 @@ impl MemoryExtractor for RuleExtractor {
         let mut out = Vec::new();
 
         for c in cases {
+            // 宁缺毋滥：若既没有改动文件也没有明确解法说明，绝不生成“经过修改并验证通过”的空壳排障记忆
+            let Some(solution) = (if let Some(hint) = &c.solution_hint {
+                Some(hint.clone())
+            } else if !c.changed_files.is_empty() {
+                Some(format!(
+                    "通过修改 {} 解决并重新验证通过。",
+                    c.changed_files.iter().take(4).cloned().collect::<Vec<_>>().join("、")
+                ))
+            } else {
+                None
+            }) else {
+                continue;
+            };
             let title = if !c.error_codes.is_empty() {
                 format!("排障：{}（{}）", c.error_codes[0], truncate(&c.failure_summary, 40))
             } else {
                 format!("排障：{}", truncate(&c.failure_summary, 52))
-            };
-            let solution = if c.changed_files.is_empty() {
-                "经过修改并重新运行验证通过，请结合会话轨迹查看具体改动。".to_string()
-            } else {
-                format!(
-                    "修改 {} 后重新验证通过。",
-                    c.changed_files.iter().take(4).cloned().collect::<Vec<_>>().join("、")
-                )
             };
             let pool = if c.repo_id.is_some() {
                 Pool::L1Repo
@@ -367,11 +382,29 @@ mod tests {
                 EventType::TestCompleted,
                 json!({ "status": "FAIL", "stderr": "error[E0382]: borrow of moved value" }),
             ),
+            ev(
+                EventType::FileChanged,
+                json!({ "path": "src/main.rs", "diff": "+let sid = session_id.clone();" }),
+            ),
             ev(EventType::TestCompleted, json!({ "status": "PASS" })),
         ];
         let first = RuleExtractor::new().extract(&events, &[]);
+        assert_eq!(first.len(), 1);
         let existing = first[0].draft.clone().into_unit("u1").unwrap();
         let second = RuleExtractor::new().extract(&events, &[existing]);
         assert_eq!(second[0].operation, DistillOp::Noop);
+    }
+
+    #[test]
+    fn drops_empty_shell_without_concrete_fix() {
+        let events = vec![
+            ev(
+                EventType::TestCompleted,
+                json!({ "status": "FAIL", "stderr": "CommandNotFoundException: node not found" }),
+            ),
+            ev(EventType::TestCompleted, json!({ "status": "PASS" })),
+        ];
+        let proposals = RuleExtractor::new().extract(&events, &[]);
+        assert!(proposals.is_empty());
     }
 }
