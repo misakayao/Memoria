@@ -23,7 +23,7 @@ use clap::Parser;
 use memoria_context::{extract_error_codes, parse_file_ast};
 use memoria_core::brand;
 use memoria_core::evidence::{contributor_hash, independence_key};
-use memoria_core::util::new_id;
+use memoria_core::util::{content_hash, new_id};
 use memoria_core::{
     AgentEvent, EventType, EvidenceRecord, EvidenceSource, MemoryDraft, MemoryPatch, MemoryType,
     MemoryUnit, Pool, VerificationStatus,
@@ -33,13 +33,17 @@ use memoria_distill::llm::{
     refine_memory_with_llm, test_llm_connection, ActiveExtractor, LlmExtractor, LlmExtractorConfig,
 };
 use memoria_distill::skill::synthesize_skill;
-use memoria_distill::transcript::{distill_transcript_detailed, distill_transcript_with_optional_llm};
+use memoria_distill::transcript::{
+    distill_transcript_deep, distill_transcript_with_optional_llm,
+};
 use memoria_distill::{DistillOp, MemoryExtractor, RuleExtractor};
 use memoria_embedding::{EmbeddingConfig, EmbeddingWorker, HttpReranker, Reranker};
 use memoria_governance::{evaluate_promotion, PromotionPolicy, PromotionStage};
 use memoria_retrieval::{RetrievalContext, RetrievalEngine};
 use memoria_security::sanitize;
-use memoria_storage::{LocalStore, MemoryFilter, PromotionRecord};
+use memoria_storage::{
+    LocalStore, MemoryFilter, PromotionRecord, ScanCheckpoint, ScanCheckpointStats,
+};
 use memoria_sync::{
     cluster_fingerprint, PromotionPackage, RemoteClient, RemoteRetrieveRequest, SanitizedEvidence,
 };
@@ -120,6 +124,16 @@ struct Args {
     upstream_llm_key: Option<String>,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScanLogEntry {
+    pub ts: String,
+    /// `"info" | "hit" | "skip" | "warn"`
+    pub level: String,
+    pub session: String,
+    pub detail: String,
+}
+
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ScanJobState {
@@ -128,12 +142,31 @@ pub(crate) struct ScanJobState {
     pub engine: String,
     pub total: usize,
     pub processed: usize,
+    pub skipped_cached: usize,
+    pub chunk_current: usize,
+    pub chunk_total: usize,
     pub current_label: String,
     pub llm_hits: usize,
     pub rule_hits: usize,
     pub llm_errors: usize,
     pub last_llm_error: Option<String>,
+    pub logs: Vec<ScanLogEntry>,
+    pub checkpoint_stats: ScanCheckpointStats,
     pub proposals: Vec<serde_json::Value>,
+}
+
+fn push_scan_log(g: &mut ScanJobState, level: &str, session: &str, detail: impl Into<String>) {
+    let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+    g.logs.push(ScanLogEntry {
+        ts,
+        level: level.to_string(),
+        session: session.to_string(),
+        detail: detail.into(),
+    });
+    if g.logs.len() > 150 {
+        let excess = g.logs.len() - 150;
+        g.logs.drain(0..excess);
+    }
 }
 
 pub(crate) struct AppState {
@@ -384,6 +417,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/sessions/scan-local", post(scan_local_cli_sessions))
         .route("/sessions/scan-job", get(get_scan_job).post(start_scan_job))
         .route("/sessions/scan-job/cancel", post(cancel_scan_job))
+        .route("/sessions/checkpoints", get(get_scan_checkpoints))
+        .route("/sessions/checkpoints/reset", post(reset_scan_checkpoints))
         .route("/sessions/{session_id}/distill", post(distill_existing_session))
         .route("/demo/seed", post(seed_demo_memories))
         .route("/embedding/status", get(embedding_status))
@@ -1043,12 +1078,9 @@ async fn scan_local_cli_sessions(
 }
 
 fn walk_local_jsonl(dir: &std::path::Path, max_files: usize, only_transcript_name: bool) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        if out.len() >= max_files {
-            break;
-        }
         if let Ok(rd) = std::fs::read_dir(cur) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -1067,19 +1099,22 @@ fn walk_local_jsonl(dir: &std::path::Path, max_files: usize, only_transcript_nam
                     if only_transcript_name && fname != "transcript.jsonl" {
                         continue;
                     }
-                    out.push(p);
-                    if out.len() >= max_files {
-                        break;
-                    }
+                    let mtime = p
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    found.push((mtime, p));
                 }
             }
         }
     }
-    out
+    // 按最近修改时间倒序排列，确保最新会话优先被扫描
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().take(max_files).map(|(_, p)| p).collect()
 }
 
 /// 只读扫描 OpenCode 的 SQLite 数据库 (`~/.local/share/opencode/opencode.db`)，
-/// 提取最近若干个顶层会话（跳过空白/纯测试会话）的对话文本。
+/// 按时间顺序完整读取每个会话的全部对话文本与报错工具输出（不再掐头去尾丢中间）。
 fn read_opencode_sessions(
     db_path: &std::path::Path,
     limit: usize,
@@ -1112,24 +1147,14 @@ fn read_opencode_sessions(
         .unwrap_or_default();
 
     let mut out = Vec::new();
-    // 双向采样：取前 20 条（原始问题）+ 后 50 条（最终修复结论与验证结果），彻底解决长会话结尾被截断的问题
-    let Ok(mut head_stmt) = conn.prepare(
+    // 按时间顺序完整读取最多 300 条文本/工具报错分片，保证长会话中段排障细节完整保留
+    let Ok(mut msg_stmt) = conn.prepare(
         "SELECT m.data, p.data
          FROM message m
          JOIN part p ON p.message_id = m.id
          WHERE m.session_id = ?1
          ORDER BY m.time_created ASC, p.time_created ASC
-         LIMIT 25",
-    ) else {
-        return out;
-    };
-    let Ok(mut tail_stmt) = conn.prepare(
-        "SELECT m.data, p.data
-         FROM message m
-         JOIN part p ON p.message_id = m.id
-         WHERE m.session_id = ?1
-         ORDER BY m.time_created DESC, p.time_created DESC
-         LIMIT 60",
+         LIMIT 300",
     ) else {
         return out;
     };
@@ -1139,18 +1164,37 @@ fn read_opencode_sessions(
         let p_val = serde_json::from_str::<serde_json::Value>(p_json).ok()?;
         let role = m_val.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let ptype = p_val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if ptype != "text" {
-            return None;
-        }
-        let t = p_val.get("text").and_then(|v| v.as_str())?.trim();
-        if t.chars().count() < 6 {
-            return None;
-        }
-        let snippet: String = t.chars().take(1500).collect();
-        if role == "user" {
-            Some(format!("User: {snippet}"))
-        } else if role == "assistant" {
-            Some(format!("Assistant: {snippet}"))
+        if ptype == "text" {
+            let t = p_val.get("text").and_then(|v| v.as_str())?.trim();
+            if t.chars().count() < 6 {
+                return None;
+            }
+            let snippet: String = t.chars().take(2400).collect();
+            if role == "user" {
+                Some(format!("User: {snippet}"))
+            } else if role == "assistant" {
+                Some(format!("Assistant: {snippet}"))
+            } else {
+                None
+            }
+        } else if ptype == "tool" {
+            // 保留失败的工具报错片段，帮助 LLM 抓到真实的错误码与根因
+            let status = p_val.pointer("/state/status").and_then(|v| v.as_str()).unwrap_or("");
+            let err = p_val
+                .pointer("/state/error")
+                .and_then(|v| v.as_str())
+                .or_else(|| p_val.pointer("/state/output").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim();
+            let low = err.to_lowercase();
+            if (status == "error" || low.contains("error[") || low.contains("failed") || low.contains("exception"))
+                && err.chars().count() >= 12
+            {
+                let snippet: String = err.chars().take(600).collect();
+                Some(format!("[ToolError]: {snippet}"))
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -1158,31 +1202,15 @@ fn read_opencode_sessions(
 
     for (sid, title, dir) in rows {
         let mut turns = Vec::new();
-        if let Ok(pairs) = head_stmt.query_map([&sid], |r| {
+        if let Ok(pairs) = msg_stmt.query_map([&sid], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }) {
             for (m, p) in pairs.flatten() {
                 if let Some(t) = extract_turn(&m, &p) {
-                    if !turns.contains(&t) {
+                    if turns.last() != Some(&t) {
                         turns.push(t);
                     }
                 }
-            }
-        }
-        let mut tail_turns = Vec::new();
-        if let Ok(pairs) = tail_stmt.query_map([&sid], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for (m, p) in pairs.flatten() {
-                if let Some(t) = extract_turn(&m, &p) {
-                    tail_turns.push(t);
-                }
-            }
-        }
-        tail_turns.reverse();
-        for t in tail_turns {
-            if !turns.contains(&t) {
-                turns.push(t);
             }
         }
         if turns.len() >= 2 {
@@ -2020,7 +2048,7 @@ fn load_active_llm_config(store: &LocalStore) -> Option<LlmExtractorConfig> {
         base_url: saved.base_url.trim().to_string(),
         model: saved.model.trim().to_string(),
         api_key: (!saved.api_key.trim().is_empty()).then(|| saved.api_key.trim().to_string()),
-        timeout_secs: 30,
+        timeout_secs: 120,
     })
 }
 
@@ -2528,19 +2556,12 @@ fn read_codex_sqlite_threads(
         .map(|it| it.flatten().collect())
         .unwrap_or_default();
 
-    let Ok(mut head_stmt) = th_conn.prepare(
+    // 按时间顺序完整读取最多 250 条消息（含失败命令报错），保留长会话中段排障细节
+    let Ok(mut all_stmt) = th_conn.prepare(
         "SELECT item_type, item_json FROM thread_items
-         WHERE thread_id = ?1 AND item_type IN ('userMessage', 'agentMessage')
+         WHERE thread_id = ?1 AND item_type IN ('userMessage', 'agentMessage', 'commandExecution')
          ORDER BY created_at_ms ASC
-         LIMIT 15",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(mut tail_stmt) = th_conn.prepare(
-        "SELECT item_type, item_json FROM thread_items
-         WHERE thread_id = ?1 AND item_type IN ('userMessage', 'agentMessage')
-         ORDER BY created_at_ms DESC
-         LIMIT 35",
+         LIMIT 250",
     ) else {
         return Vec::new();
     };
@@ -2563,15 +2584,31 @@ fn read_codex_sqlite_threads(
             if t.chars().count() < 6 {
                 return None;
             }
-            let snippet: String = t.chars().take(1200).collect();
+            let snippet: String = t.chars().take(2000).collect();
             Some(format!("User: {snippet}"))
         } else if itype == "agentMessage" {
             let t = v.get("text").and_then(|t| t.as_str())?.trim();
             if t.chars().count() < 12 {
                 return None;
             }
-            let snippet: String = t.chars().take(1600).collect();
+            let snippet: String = t.chars().take(2400).collect();
             Some(format!("Assistant: {snippet}"))
+        } else if itype == "commandExecution" {
+            let exit_code = v.get("exitCode").and_then(|c| c.as_i64()).unwrap_or(0);
+            if exit_code == 0 {
+                return None;
+            }
+            let out = v
+                .get("aggregatedOutput")
+                .or_else(|| v.get("output"))
+                .and_then(|o| o.as_str())
+                .unwrap_or("")
+                .trim();
+            if out.chars().count() < 12 {
+                return None;
+            }
+            let snippet: String = out.chars().take(600).collect();
+            Some(format!("[ToolError]: {snippet}"))
         } else {
             None
         }
@@ -2580,31 +2617,15 @@ fn read_codex_sqlite_threads(
     let mut out = Vec::new();
     for (tid, title, cwd) in threads {
         let mut turns = Vec::new();
-        if let Ok(rows) = head_stmt.query_map([&tid], |r| {
+        if let Ok(rows) = all_stmt.query_map([&tid], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }) {
             for (it, ij) in rows.flatten() {
                 if let Some(t) = parse_item(&it, &ij) {
-                    if !turns.contains(&t) {
+                    if turns.last() != Some(&t) {
                         turns.push(t);
                     }
                 }
-            }
-        }
-        let mut tail_turns = Vec::new();
-        if let Ok(rows) = tail_stmt.query_map([&tid], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for (it, ij) in rows.flatten() {
-                if let Some(t) = parse_item(&it, &ij) {
-                    tail_turns.push(t);
-                }
-            }
-        }
-        tail_turns.reverse();
-        for t in tail_turns {
-            if !turns.contains(&t) {
-                turns.push(t);
             }
         }
         if turns.len() >= 2 {
@@ -2874,7 +2895,42 @@ fn strip_simple_html(html: &str) -> String {
 #[serde(rename_all = "camelCase")]
 struct StartScanJobReq {
     source: Option<String>,
+    /// `0` 表示全量历史（单次最高 2000 个会话），正数表示扫描最近 N 个会话
     max_sessions: Option<usize>,
+    /// 默认 `true`：跳过内容未变且已由同等/更强引擎深扫过的会话；开启 LLM 后会自动补扫之前仅用规则扫过的会话
+    incremental: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ResetCheckpointsReq {
+    #[serde(default)]
+    only_rule: bool,
+}
+
+async fn get_scan_checkpoints(State(st): State<Arc<AppState>>) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let stats = tokio::task::spawn_blocking(move || st2.store.scan_checkpoint_stats())
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(stats))
+}
+
+async fn reset_scan_checkpoints(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ResetCheckpointsReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let (cleared, stats) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let n = st2.store.clear_scan_checkpoints(req.only_rule)?;
+        let stats = st2.store.scan_checkpoint_stats()?;
+        Ok((n, stats))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "cleared": cleared, "stats": stats })))
 }
 
 async fn get_scan_job(State(st): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2885,6 +2941,7 @@ async fn get_scan_job(State(st): State<Arc<AppState>>) -> impl IntoResponse {
 async fn cancel_scan_job(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     if let Ok(mut g) = st.scan_job.lock() {
         g.cancelled = true;
+        push_scan_log(&mut g, "warn", "系统", "收到中止指令，正在安全结束当前会话...");
     }
     Json(json!({ "cancelled": true }))
 }
@@ -2903,35 +2960,61 @@ async fn start_scan_job(
         }
     }
     let source = req.source.unwrap_or_else(|| "all".into());
-    let max_sessions = req.max_sessions.unwrap_or(40).clamp(5, 120);
+    let raw_max = req.max_sessions.unwrap_or(60);
+    let max_sessions = if raw_max == 0 {
+        2000
+    } else {
+        raw_max.clamp(1, 2000)
+    };
+    let incremental = req.incremental.unwrap_or(true);
     let st2 = st.clone();
 
-    let active_llm_preview = {
+    let (active_llm_preview, cp_stats_init) = {
         let st_c = st.clone();
-        tokio::task::spawn_blocking(move || load_active_llm_config(&st_c.store))
-            .await
-            .ok()
-            .flatten()
+        tokio::task::spawn_blocking(move || {
+            (
+                load_active_llm_config(&st_c.store),
+                st_c.store.scan_checkpoint_stats().unwrap_or_default(),
+            )
+        })
+        .await
+        .unwrap_or((None, ScanCheckpointStats::default()))
     };
     let engine_label = active_llm_preview
         .as_ref()
-        .map(|c| format!("LLM ({})", c.model))
+        .map(|c| format!("LLM 深度精读 ({})", c.model))
         .unwrap_or_else(|| "离线原子规则引擎".into());
 
     if let Ok(mut g) = st.scan_job.lock() {
         *g = ScanJobState {
             running: true,
             cancelled: false,
-            engine: engine_label,
+            engine: engine_label.clone(),
             total: 0,
             processed: 0,
+            skipped_cached: 0,
+            chunk_current: 0,
+            chunk_total: 0,
             current_label: "正在收集本机会话列表...".into(),
             llm_hits: 0,
             rule_hits: 0,
             llm_errors: 0,
             last_llm_error: None,
+            logs: Vec::new(),
+            checkpoint_stats: cp_stats_init,
             proposals: Vec::new(),
         };
+        push_scan_log(
+            &mut g,
+            "info",
+            "系统",
+            format!(
+                "启动扫描（引擎：{}，上限：{}，增量续扫：{}）",
+                engine_label,
+                if raw_max == 0 { "全部历史".to_string() } else { format!("{max_sessions} 会话") },
+                if incremental { "开启" } else { "关闭/全重扫" }
+            ),
+        );
     }
 
     tokio::task::spawn_blocking(move || {
@@ -2943,6 +3026,11 @@ async fn start_scan_job(
         let active_llm = load_active_llm_config(&st2.store);
 
         let mut queue: Vec<(String, String, String, Option<String>, String)> = Vec::new();
+        let per_jsonl_limit = if source == "all" {
+            (max_sessions / 3).clamp(15, 200)
+        } else {
+            max_sessions.min(500)
+        };
 
         let mut roots = Vec::new();
         if source == "all" || source == "claude" {
@@ -2963,8 +3051,8 @@ async fn start_scan_job(
             if !root.is_dir() {
                 continue;
             }
-            for path in walk_local_jsonl(&root, 15, only_tr) {
-                let content = read_jsonl_capped(&path, 2 * 1024 * 1024, 64 * 1024);
+            for path in walk_local_jsonl(&root, per_jsonl_limit, only_tr) {
+                let content = read_jsonl_capped(&path, 6 * 1024 * 1024, 128 * 1024);
                 if content.trim().is_empty() {
                     continue;
                 }
@@ -2988,7 +3076,7 @@ async fn start_scan_job(
         if source == "all" || source == "opencode" {
             let oc_db = home.join(".local").join("share").join("opencode").join("opencode.db");
             if oc_db.is_file() {
-                let lim = if source == "opencode" { max_sessions } else { (max_sessions / 2).max(10) };
+                let lim = if source == "opencode" { max_sessions } else { (max_sessions / 2).max(20) };
                 for (sid, title, dir, transcript) in read_opencode_sessions(&oc_db, lim) {
                     let repo = std::path::Path::new(&dir)
                         .file_name()
@@ -3008,7 +3096,7 @@ async fn start_scan_job(
                 let lim = if source == "codex" || source == "chatgpt" {
                     max_sessions
                 } else {
-                    (max_sessions / 2).max(12)
+                    (max_sessions / 2).max(20)
                 };
                 for (tid, title, cwd, transcript) in read_codex_sqlite_threads(&codex_dir, lim) {
                     let repo = infer_repo_from_cwd(&cwd);
@@ -3021,6 +3109,7 @@ async fn start_scan_job(
         let total = queue.len();
         if let Ok(mut g) = st2.scan_job.lock() {
             g.total = total;
+            push_scan_log(&mut g, "info", "系统", format!("共收集到 {total} 个候选会话，开始逐一深度分析"));
         }
 
         for (idx, (src_label, sid, title, repo_opt, raw)) in queue.into_iter().enumerate() {
@@ -3029,18 +3118,57 @@ async fn start_scan_job(
             }
             let display_title = title.lines().next().unwrap_or(&sid).trim();
             let short_disp: String = display_title.chars().take(34).collect();
-            if let Ok(mut g) = st2.scan_job.lock() {
-                g.current_label = format!("[{src_label}] {short_disp}");
+            let sess_tag = format!("[{src_label}] {short_disp}");
+            let raw_hash = content_hash(&raw)[..16].to_string();
+
+            // 增量断点续扫：内容未变且已由同等或更强引擎（LLM）深扫过则直接跳过
+            if incremental {
+                if let Ok(Some(cp)) = st2.store.get_scan_checkpoint(&src_label, &sid) {
+                    let engine_ok = active_llm.is_none() || cp.engine == "llm";
+                    if cp.content_hash == raw_hash && engine_ok {
+                        if let Ok(mut g) = st2.scan_job.lock() {
+                            g.skipped_cached += 1;
+                            g.processed = idx + 1;
+                            g.current_label = format!("跳过已深扫：{sess_tag}");
+                            push_scan_log(
+                                &mut g,
+                                "skip",
+                                &sess_tag,
+                                format!("内容未变且已由 {} 深扫过（历史产出 {} 条），跳过", cp.engine, cp.proposal_count),
+                            );
+                        }
+                        continue;
+                    }
+                }
             }
 
-            let mut outcome = distill_transcript_detailed(
+            let raw_chars = raw.chars().count();
+            if let Ok(mut g) = st2.scan_job.lock() {
+                g.current_label = format!("{sess_tag}（{raw_chars} 字）");
+                g.chunk_current = 0;
+                g.chunk_total = 0;
+                push_scan_log(&mut g, "info", &sess_tag, format!("开始精读（原始 {raw_chars} 字）"));
+            }
+
+            let st_cb = st2.clone();
+            let sess_tag_cb = sess_tag.clone();
+            let mut outcome = distill_transcript_deep(
                 &raw,
                 &st2.user_id,
                 &sid,
                 repo_opt.as_deref(),
                 &existing,
                 active_llm.as_ref(),
+                |c_idx, c_tot, msg| {
+                    if let Ok(mut g) = st_cb.scan_job.lock() {
+                        g.chunk_current = c_idx;
+                        g.chunk_total = c_tot;
+                        g.current_label = format!("{sess_tag_cb} · {msg}");
+                        push_scan_log(&mut g, "info", &sess_tag_cb, msg.to_string());
+                    }
+                },
             );
+
             let is_single_non_atomic = outcome.proposals.len() == 1
                 && !outcome.proposals[0]
                     .draft
@@ -3058,16 +3186,40 @@ async fn start_scan_job(
                 }
             }
 
+            let valid_count = outcome
+                .proposals
+                .iter()
+                .filter(|p| p.operation != DistillOp::Noop)
+                .count();
+
+            // 仅在未发生全段 LLM 失败时记录断点（避免网络波动误标为已深扫）
+            let llm_all_failed = active_llm.is_some() && !outcome.used_llm && outcome.llm_error.is_some();
+            if !llm_all_failed {
+                let _ = st2.store.upsert_scan_checkpoint(&ScanCheckpoint {
+                    source: src_label.clone(),
+                    session_id: sid.clone(),
+                    content_hash: raw_hash,
+                    engine: if outcome.used_llm { "llm".into() } else { "rule".into() },
+                    proposal_count: valid_count as i64,
+                    scanned_at: Utc::now().to_rfc3339(),
+                });
+            }
+            let fresh_cp_stats = st2.store.scan_checkpoint_stats().unwrap_or_default();
+
             if let Ok(mut g) = st2.scan_job.lock() {
                 g.processed = idx + 1;
-                if let Some(err) = outcome.llm_error {
+                g.checkpoint_stats = fresh_cp_stats;
+                if let Some(err) = outcome.llm_error.clone() {
                     g.llm_errors += 1;
-                    g.last_llm_error = Some(err);
+                    g.last_llm_error = Some(err.clone());
+                    push_scan_log(&mut g, "warn", &sess_tag, format!("LLM 调用异常：{err}"));
                 }
+                let mut titles_here = Vec::new();
                 for p in outcome.proposals {
                     if p.operation == DistillOp::Noop {
                         continue;
                     }
+                    titles_here.push(p.draft.title.clone());
                     if outcome.used_llm {
                         g.llm_hits += 1;
                     } else {
@@ -3080,16 +3232,49 @@ async fn start_scan_job(
                         "proposal": p,
                     }));
                 }
+                if !titles_here.is_empty() {
+                    push_scan_log(
+                        &mut g,
+                        "hit",
+                        &sess_tag,
+                        format!(
+                            "{} 提炼 {} 条（共精读 {} 段）：{}",
+                            if outcome.used_llm { "✨ LLM" } else { "规则" },
+                            titles_here.len(),
+                            outcome.chunks_analyzed,
+                            titles_here.join(" / ")
+                        ),
+                    );
+                } else if let Some(reason) = outcome.skipped_reason {
+                    push_scan_log(&mut g, "skip", &sess_tag, format!("跳过：{reason}"));
+                } else {
+                    push_scan_log(
+                        &mut g,
+                        "info",
+                        &sess_tag,
+                        format!("精读 {} 段（{} 字）完毕，无新增高复用记忆", outcome.chunks_analyzed, outcome.total_chars),
+                    );
+                }
             }
         }
 
         if let Ok(mut g) = st2.scan_job.lock() {
             g.running = false;
+            g.chunk_current = 0;
+            g.chunk_total = 0;
             g.current_label = if g.cancelled {
                 "已手动停止扫描".into()
             } else {
-                format!("扫描完成（共处理 {}/{} 个会话）", g.processed, g.total)
+                format!(
+                    "扫描完成（检查 {}/{} 个会话，跳过已深扫 {} 个，提炼 {} 条）",
+                    g.processed,
+                    g.total,
+                    g.skipped_cached,
+                    g.proposals.len()
+                )
             };
+            let summary = g.current_label.clone();
+            push_scan_log(&mut g, "info", "系统", summary);
         }
     });
 

@@ -13,16 +13,19 @@ use memoria_core::{
 };
 use serde_json::{json, Value};
 
-use crate::llm::{distill_transcript_with_llm_result, LlmExtractorConfig};
-use crate::{decide_dedup, DistillProposal, Fingerprints, MemoryExtractor, RuleExtractor};
+use crate::llm::{distill_chunk_with_llm_result, LlmExtractorConfig};
+use crate::{decide_dedup, DistillOp, DistillProposal, Fingerprints, MemoryExtractor, RuleExtractor};
 
-/// 提炼结果（含使用的引擎名称与 LLM 回退错误，便于前端可视化提示）。
+/// 提炼结果（含引擎、分段精读统计、跳过原因与 LLM 错误，便于前端透明展示分析过程）。
 #[derive(Debug, Clone)]
 pub struct DistillOutcome {
     pub events: Vec<AgentEvent>,
     pub proposals: Vec<DistillProposal>,
     pub used_llm: bool,
     pub llm_error: Option<String>,
+    pub chunks_analyzed: usize,
+    pub total_chars: usize,
+    pub skipped_reason: Option<String>,
 }
 
 /// 解析任意历史会话文本，返回转换后的 L0 事件与候选记忆提议（纯离线模式）。
@@ -50,7 +53,7 @@ pub fn distill_transcript_with_optional_llm(
     (o.events, o.proposals)
 }
 
-/// 两段式历史会话提炼（详细返回：明确告知走了 LLM 还是回退了规则，以及 LLM 报错原因）。
+/// 两段式历史会话提炼（兼容旧签名）。
 pub fn distill_transcript_detailed(
     raw: &str,
     user_id: &str,
@@ -59,6 +62,22 @@ pub fn distill_transcript_detailed(
     existing: &[MemoryUnit],
     llm_cfg: Option<&LlmExtractorConfig>,
 ) -> DistillOutcome {
+    distill_transcript_deep(raw, user_id, session_id, repo_id, existing, llm_cfg, |_, _, _| {})
+}
+
+/// 深度分段精读提炼（支持进度回调：汇报当前正在阅读第几段、字数、提炼命中数）。
+pub fn distill_transcript_deep<F>(
+    raw: &str,
+    user_id: &str,
+    session_id: &str,
+    repo_id: Option<&str>,
+    existing: &[MemoryUnit],
+    llm_cfg: Option<&LlmExtractorConfig>,
+    mut on_progress: F,
+) -> DistillOutcome
+where
+    F: FnMut(usize, usize, &str),
+{
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return DistillOutcome {
@@ -66,6 +85,9 @@ pub fn distill_transcript_detailed(
             proposals: Vec::new(),
             used_llm: false,
             llm_error: None,
+            chunks_analyzed: 0,
+            total_chars: 0,
+            skipped_reason: Some("会话内容为空".into()),
         };
     }
 
@@ -78,6 +100,9 @@ pub fn distill_transcript_detailed(
                 proposals: props,
                 used_llm: false,
                 llm_error: None,
+                chunks_analyzed: 1,
+                total_chars: trimmed.chars().count(),
+                skipped_reason: None,
             };
         }
     }
@@ -87,13 +112,24 @@ pub fn distill_transcript_detailed(
         let (events, turns) = parse_jsonl_turns(trimmed, user_id, session_id, repo_id);
         if !turns.is_empty() {
             let combined = turns.join("\n\n");
-            let (proposals, used_llm, llm_error) =
-                distill_conversation_text(&combined, session_id, repo_id, existing, llm_cfg);
+            let total_chars = combined.chars().count();
+            let (proposals, used_llm, llm_error, chunks_analyzed, skipped_reason) =
+                distill_conversation_text_deep(
+                    &combined,
+                    session_id,
+                    repo_id,
+                    existing,
+                    llm_cfg,
+                    &mut on_progress,
+                );
             return DistillOutcome {
                 events,
                 proposals,
                 used_llm,
                 llm_error,
+                chunks_analyzed,
+                total_chars,
+                skipped_reason,
             };
         }
         let proposals = RuleExtractor::new().extract(&events, existing);
@@ -102,12 +138,23 @@ pub fn distill_transcript_detailed(
             proposals,
             used_llm: false,
             llm_error: None,
+            chunks_analyzed: 1,
+            total_chars: trimmed.chars().count(),
+            skipped_reason: None,
         };
     }
 
     // 格式 3：自由格式 Markdown / 纯文本对话或排障日志
-    let (proposals, used_llm, llm_error) =
-        distill_conversation_text(trimmed, session_id, repo_id, existing, llm_cfg);
+    let total_chars = trimmed.chars().count();
+    let (proposals, used_llm, llm_error, chunks_analyzed, skipped_reason) =
+        distill_conversation_text_deep(
+            trimmed,
+            session_id,
+            repo_id,
+            existing,
+            llm_cfg,
+            &mut on_progress,
+        );
     let ev = AgentEvent {
         event_id: new_id(),
         user_id: user_id.to_string(),
@@ -125,43 +172,124 @@ pub fn distill_transcript_detailed(
         proposals,
         used_llm,
         llm_error,
+        chunks_analyzed,
+        total_chars,
+        skipped_reason,
     }
 }
 
-fn distill_conversation_text(
+fn distill_conversation_text_deep<F>(
     text: &str,
     session_id: &str,
     repo_id: Option<&str>,
     existing: &[MemoryUnit],
     llm_cfg: Option<&LlmExtractorConfig>,
-) -> (Vec<DistillProposal>, bool, Option<String>) {
+    on_progress: &mut F,
+) -> (Vec<DistillProposal>, bool, Option<String>, usize, Option<String>)
+where
+    F: FnMut(usize, usize, &str),
+{
     // Stage 1：会话级价值粗筛（直接拦截进度周报、修图闲聊、人为注错测试）
     if is_non_reusable_session(text) {
-        return (Vec::new(), llm_cfg.is_some(), None);
+        on_progress(0, 0, "识别为非复用内容（周报/修图/测试探活），已跳过");
+        return (
+            Vec::new(),
+            llm_cfg.is_some(),
+            None,
+            0,
+            Some("非复用内容（进度汇报/修图/测试探活）".into()),
+        );
     }
 
-    // Stage 2A：如果用户配置了精炼大模型，压缩高信号摘要后交由 LLM 输出 0~5 条原子记忆
+    // Stage 2A：若配置了精炼大模型，按 ~9000 字滑动窗口完整分段精读（覆盖开头、中段排障与结尾结论）
     let mut llm_err: Option<String> = None;
     if let Some(cfg) = llm_cfg {
-        let digest = build_compressed_digest(text, 5500);
-        match distill_transcript_with_llm_result(cfg, &digest, session_id, repo_id, existing) {
-            Ok(llm_props) => return (llm_props, true, None),
-            Err(e) => {
-                llm_err = Some(e);
+        let chunks = build_deep_chunks(text, 7500, 6);
+        let total_chunks = chunks.len();
+        if total_chunks == 0 {
+            on_progress(0, 0, "有效对话过短，已跳过");
+            return (Vec::new(), true, None, 0, Some("有效对话过短".into()));
+        }
+
+        let mut all_props: Vec<DistillProposal> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_titles: Vec<String> = Vec::new();
+        let mut any_chunk_ok = false;
+
+        for (i, chunk) in chunks.iter().enumerate() {
+            let c_idx = i + 1;
+            let c_len = chunk.chars().count();
+            on_progress(
+                c_idx,
+                total_chunks,
+                &format!("LLM 精读第 {c_idx}/{total_chunks} 段（{c_len} 字）..."),
+            );
+            match distill_chunk_with_llm_result(
+                cfg,
+                chunk,
+                session_id,
+                repo_id,
+                existing,
+                &seen_titles,
+                Some((c_idx, total_chunks)),
+            ) {
+                Ok(props) => {
+                    any_chunk_ok = true;
+                    let mut added_here = 0usize;
+                    for p in props {
+                        if p.operation == DistillOp::Noop {
+                            continue;
+                        }
+                        let norm_title = p
+                            .draft
+                            .title
+                            .to_lowercase()
+                            .replace([' ', '·', '-', '_', ':', '：'], "");
+                        let dedup_key = format!("{}|{}", norm_title, p.fingerprints.solution);
+                        if seen_keys.insert(norm_title.clone()) && seen_keys.insert(dedup_key) {
+                            seen_titles.push(p.draft.title.clone());
+                            all_props.push(p);
+                            added_here += 1;
+                        }
+                    }
+                    on_progress(
+                        c_idx,
+                        total_chunks,
+                        &format!("第 {c_idx}/{total_chunks} 段完成，提炼 {added_here} 条"),
+                    );
+                    if all_props.len() >= 8 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    on_progress(
+                        c_idx,
+                        total_chunks,
+                        &format!("第 {c_idx}/{total_chunks} 段 LLM 失败: {e}"),
+                    );
+                    llm_err = Some(e);
+                }
             }
+        }
+
+        if any_chunk_ok {
+            return (all_props, true, llm_err, total_chunks, None);
         }
     }
 
-    // Stage 2B：离线原子规则引擎
+    // Stage 2B：离线原子规则引擎（未配置 LLM 或所有分段 LLM 调用均失败时回退）
+    on_progress(1, 1, "使用离线原子规则引擎分析...");
     let atomic = extract_atomic_bullet_memories(text, session_id, repo_id, existing);
     if !atomic.is_empty() {
-        return (atomic, false, llm_err);
+        return (atomic, false, llm_err, 1, None);
     }
 
     (
         extract_from_conversation(text, session_id, repo_id, existing),
         false,
         llm_err,
+        1,
+        None,
     )
 }
 
@@ -208,7 +336,7 @@ fn parse_jsonl_turns(
             if let Some(text) = v.get("content").and_then(|x| x.as_str()) {
                 let t = text.trim();
                 if !t.is_empty() {
-                    turns.push(format!("Assistant: {}", truncate(t, 800)));
+                    turns.push(format!("Assistant: {}", truncate(t, 2400)));
                 }
             }
             continue;
@@ -219,6 +347,9 @@ fn parse_jsonl_turns(
                     let failed = !text.contains("Command exited with code 0");
                     let cleaned = clean_antigravity_cmd_output(text);
                     if !cleaned.is_empty() {
+                        if failed {
+                            turns.push(format!("[ToolError]: {}", truncate(&cleaned, 600)));
+                        }
                         events.push(AgentEvent {
                             event_id: new_id(),
                             user_id: user_id.to_string(),
@@ -269,7 +400,7 @@ fn parse_jsonl_turns(
                         continue;
                     }
                     if prole == "user" {
-                        turns.push(format!("User: {}", truncate(&t, 600)));
+                        turns.push(format!("User: {}", truncate(&t, 1600)));
                         events.push(AgentEvent {
                             event_id: new_id(),
                             user_id: user_id.to_string(),
@@ -283,7 +414,7 @@ fn parse_jsonl_turns(
                             payload: json!({ "prompt": truncate(&t, 600) }),
                         });
                     } else {
-                        turns.push(format!("Assistant: {}", truncate(&t, 800)));
+                        turns.push(format!("Assistant: {}", truncate(&t, 2400)));
                     }
                 }
             } else if ptype == "custom_tool_call_output" || ptype == "function_call_output" {
@@ -291,6 +422,9 @@ fn parse_jsonl_turns(
                     let low = out.to_lowercase();
                     if low.contains("error") || low.contains("exit code") || low.contains("failed") {
                         let failed = low.contains("error") || low.contains("failed");
+                        if failed {
+                            turns.push(format!("[ToolError]: {}", truncate(out.trim(), 600)));
+                        }
                         events.push(AgentEvent {
                             event_id: new_id(),
                             user_id: user_id.to_string(),
@@ -471,46 +605,78 @@ fn is_non_reusable_session(text: &str) -> bool {
     false
 }
 
-/// 将长对话压缩成适合送给 Stage-2 LLM 的高信号摘要（首部诉求 + 尾部高信号结论，上限 max_chars）。
-fn build_compressed_digest(text: &str, max_chars: usize) -> String {
+/// 将完整会话清洗去噪后按滑动窗口切成多个连续分段（保留开头、中段排障与结尾结论，避免掐头去尾丢中间）。
+/// 若超长超过 `chunk_chars * max_chunks`，均匀抽样首段 + 中间关键段 + 尾段。
+pub fn build_deep_chunks(text: &str, chunk_chars: usize, max_chunks: usize) -> Vec<String> {
     let lines: Vec<String> = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !is_noise_or_chatter(l) && !is_markdown_table_line(l))
-        .map(|l| l.to_string())
+        .filter(|l| {
+            if l.is_empty() || is_noise_or_chatter(l) || is_markdown_table_line(l) {
+                return false;
+            }
+            // 过滤超长无空格 base64/十六进制二进制倾倒行
+            if l.len() > 400 && !l.contains(' ') && !l.contains('\t') {
+                return false;
+            }
+            true
+        })
+        .map(|l| truncate(l, 1800))
         .collect();
+
     if lines.is_empty() {
-        return truncate(text, max_chars);
-    }
-    let mut out = String::new();
-    let head_budget = max_chars / 3;
-    for l in lines.iter().take(12) {
-        if out.chars().count() + l.chars().count() > head_budget {
-            break;
+        let t = text.trim();
+        if t.chars().count() < 40 {
+            return Vec::new();
         }
-        out.push_str(l);
-        out.push('\n');
+        return vec![truncate(t, chunk_chars)];
     }
-    let mut tail_picked = Vec::new();
-    let tail_budget = max_chars.saturating_sub(out.chars().count());
-    let mut tail_len = 0usize;
-    for l in lines.iter().skip(12).rev() {
-        let c = l.chars().count() + 1;
-        if tail_len + c > tail_budget {
-            break;
+
+    let mut all_chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_chars = 0usize;
+    let mut overlap_tail: Vec<String> = Vec::new();
+
+    for line in &lines {
+        let lc = line.chars().count() + 1;
+        if cur_chars > 0 && cur_chars + lc > chunk_chars {
+            all_chunks.push(std::mem::take(&mut cur));
+            cur_chars = 0;
+            // 携带上一段末尾 2 行作为语境衔接
+            for prev in &overlap_tail {
+                cur.push_str(prev);
+                cur.push('\n');
+                cur_chars += prev.chars().count() + 1;
+            }
         }
-        tail_picked.push(l.as_str());
-        tail_len += c;
-    }
-    tail_picked.reverse();
-    if !tail_picked.is_empty() {
-        out.push_str("\n--- 关键结论与修复 ---\n");
-        for l in tail_picked {
-            out.push_str(l);
-            out.push('\n');
+        cur.push_str(line);
+        cur.push('\n');
+        cur_chars += lc;
+        overlap_tail.push(line.clone());
+        if overlap_tail.len() > 2 {
+            overlap_tail.remove(0);
         }
     }
-    out
+    if cur.trim().chars().count() >= 40 {
+        all_chunks.push(cur);
+    }
+
+    if all_chunks.len() <= max_chunks {
+        return all_chunks;
+    }
+
+    // 超长会话：均匀选取首段 + 中间均匀分段 + 尾段（不再只留头尾丢中间）
+    let mut picked = Vec::with_capacity(max_chunks);
+    let last_idx = all_chunks.len() - 1;
+    for k in 0..max_chunks {
+        let idx = if max_chunks <= 1 {
+            0
+        } else {
+            (k * last_idx) / (max_chunks - 1)
+        };
+        picked.push(all_chunks[idx].clone());
+    }
+    picked
 }
 
 /// 离线原子拆分器：识别 Assistant 总结里的结构化编号清单（如 `1. **xxx** — 原因。改用 yyy。`），
@@ -1257,5 +1423,25 @@ Assistant: **IMPORTANT**: Do NOT proceed without understanding what the user wan
             .as_deref()
             .map(|a| !a.contains("Do NOT proceed"))
             .unwrap_or(true));
+    }
+
+    #[test]
+    fn deep_chunks_preserve_middle_session_content() {
+        let mut lines = Vec::new();
+        for i in 0..40 {
+            lines.push(format!("User: 第{i}轮需求讨论，补充一些背景说明用于凑足字数测试分页切片效果。"));
+            if i == 20 {
+                lines.push("Assistant: 中段关键根因：Volcengine 网关对 response_format 返回 HTTP 400，改用无 response_format 重试即可解决。".into());
+            } else {
+                lines.push(format!("Assistant: 第{i}轮正常开发回复内容，记录工程上下文与模块调整说明。"));
+            }
+        }
+        let raw = lines.join("\n");
+        let chunks = build_deep_chunks(&raw, 1200, 6);
+        assert!(chunks.len() >= 2, "expected multiple chunks, got {}", chunks.len());
+        assert!(
+            chunks.iter().any(|c| c.contains("Volcengine 网关对 response_format 返回 HTTP 400")),
+            "middle-of-session insight must be preserved in chunks"
+        );
     }
 }

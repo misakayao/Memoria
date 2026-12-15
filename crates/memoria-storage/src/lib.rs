@@ -114,6 +114,26 @@ pub struct SessionSummary {
     pub ended_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanCheckpoint {
+    pub source: String,
+    pub session_id: String,
+    pub content_hash: String,
+    /// `"llm"` 或 `"rule"`
+    pub engine: String,
+    pub proposal_count: i64,
+    pub scanned_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanCheckpointStats {
+    pub total_scanned: i64,
+    pub llm_scanned: i64,
+    pub rule_scanned: i64,
+}
+
 /// 线程安全的本地 SQLite 存储封装。
 #[derive(Clone)]
 pub struct LocalStore {
@@ -858,6 +878,81 @@ impl LocalStore {
         Ok(())
     }
 
+    pub fn get_scan_checkpoint(
+        &self,
+        source: &str,
+        session_id: &str,
+    ) -> StorageResult<Option<ScanCheckpoint>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT source, session_id, content_hash, engine, proposal_count, scanned_at
+                 FROM scan_checkpoints WHERE source = ?1 AND session_id = ?2",
+                params![source, session_id],
+                |r| {
+                    Ok(ScanCheckpoint {
+                        source: r.get(0)?,
+                        session_id: r.get(1)?,
+                        content_hash: r.get(2)?,
+                        engine: r.get(3)?,
+                        proposal_count: r.get(4)?,
+                        scanned_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_scan_checkpoint(&self, cp: &ScanCheckpoint) -> StorageResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO scan_checkpoints (source, session_id, content_hash, engine, proposal_count, scanned_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source, session_id) DO UPDATE SET
+               content_hash = excluded.content_hash,
+               engine = excluded.engine,
+               proposal_count = excluded.proposal_count,
+               scanned_at = excluded.scanned_at",
+            params![
+                cp.source,
+                cp.session_id,
+                cp.content_hash,
+                cp.engine,
+                cp.proposal_count,
+                cp.scanned_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn scan_checkpoint_stats(&self) -> StorageResult<ScanCheckpointStats> {
+        let conn = self.lock()?;
+        let total_scanned: i64 =
+            conn.query_row("SELECT COUNT(*) FROM scan_checkpoints", [], |r| r.get(0))?;
+        let llm_scanned: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM scan_checkpoints WHERE engine = 'llm'",
+            [],
+            |r| r.get(0),
+        )?;
+        let rule_scanned = total_scanned.saturating_sub(llm_scanned);
+        Ok(ScanCheckpointStats {
+            total_scanned,
+            llm_scanned,
+            rule_scanned,
+        })
+    }
+
+    pub fn clear_scan_checkpoints(&self, only_rule: bool) -> StorageResult<usize> {
+        let conn = self.lock()?;
+        let n = if only_rule {
+            conn.execute("DELETE FROM scan_checkpoints WHERE engine <> 'llm'", [])?
+        } else {
+            conn.execute("DELETE FROM scan_checkpoints", [])?
+        };
+        Ok(n)
+    }
+
     pub fn log_lifecycle(
         &self,
         memory_id: &str,
@@ -1177,5 +1272,39 @@ mod tests {
             .unwrap();
         assert!(other_repo.items.is_empty());
         assert!(other_repo.filtered.iter().any(|f| f.stage == "SCOPE"));
+    }
+
+    #[test]
+    fn scan_checkpoints_roundtrip_and_selective_clear() {
+        let store = LocalStore::open_in_memory().unwrap();
+        store
+            .upsert_scan_checkpoint(&ScanCheckpoint {
+                source: "OpenCode".into(),
+                session_id: "s1".into(),
+                content_hash: "h1".into(),
+                engine: "rule".into(),
+                proposal_count: 1,
+                scanned_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        store
+            .upsert_scan_checkpoint(&ScanCheckpoint {
+                source: "OpenCode".into(),
+                session_id: "s2".into(),
+                content_hash: "h2".into(),
+                engine: "llm".into(),
+                proposal_count: 3,
+                scanned_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        let st = store.scan_checkpoint_stats().unwrap();
+        assert_eq!(st.total_scanned, 2);
+        assert_eq!(st.llm_scanned, 1);
+        assert_eq!(st.rule_scanned, 1);
+
+        let cleared = store.clear_scan_checkpoints(true).unwrap();
+        assert_eq!(cleared, 1);
+        assert!(store.get_scan_checkpoint("OpenCode", "s1").unwrap().is_none());
+        assert!(store.get_scan_checkpoint("OpenCode", "s2").unwrap().is_some());
     }
 }

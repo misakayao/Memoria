@@ -234,9 +234,16 @@ function ConsoleShell({
   const [activity, setActivity] = useState<{ recentMemories: any[]; recentSessions: any[] } | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
 
-  // 2. 收件箱（支持后台慢扫 + 实时进度条 + 边扫边审）
+  // 2. 收件箱（支持后台分段深读 + 断点续扫 + 实时分析日志）
   const [scanSource, setScanSource] = useState('all');
-  const [scanMaxSessions, setScanMaxSessions] = useState(40);
+  const [scanMaxSessions, setScanMaxSessions] = useState(60);
+  const [scanIncremental, setScanIncremental] = useState(true);
+  const [checkpointStats, setCheckpointStats] = useState<{ totalScanned: number; llmScanned: number; ruleScanned: number }>({
+    totalScanned: 0,
+    llmScanned: 0,
+    ruleScanned: 0,
+  });
+  const [showScanLogs, setShowScanLogs] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [scanJob, setScanJob] = useState<any>(null);
   const [inbox, setInbox] = useState<InboxItem[]>([]);
@@ -344,6 +351,32 @@ function ConsoleShell({
     }
   };
 
+  const loadCheckpointStats = async () => {
+    try {
+      const st = await api<any>('/sessions/checkpoints');
+      setCheckpointStats({
+        totalScanned: st.totalScanned || 0,
+        llmScanned: st.llmScanned || 0,
+        ruleScanned: st.ruleScanned || 0,
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const resetCheckpoints = async (onlyRule = false) => {
+    try {
+      const res = await api<any>('/sessions/checkpoints/reset', {
+        method: 'POST',
+        body: JSON.stringify({ onlyRule }),
+      });
+      if (res.stats) setCheckpointStats(res.stats);
+      message.success(`已清理 ${res.cleared} 条扫描断点记录`);
+    } catch (e: any) {
+      message.error(`清理失败：${e.message}`);
+    }
+  };
+
   const loadEmbedding = async () => {
     try {
       const st = await api<any>('/embedding/status');
@@ -375,10 +408,28 @@ function ConsoleShell({
     if (!token) return;
     loadMemories();
     loadToolsAndActivity();
+    loadLlmConfig();
+    loadCheckpointStats();
+    // 若后台已有扫描任务在跑（例如刷新页面），自动续接进度与日志
+    api<any>('/sessions/scan-job')
+      .then((job) => {
+        if (job && (job.running || (job.processed || 0) > 0)) {
+          setScanJob(job);
+          if (job.running) setScanning(true);
+          if ((job.proposals || []).length > 0) {
+            syncJobProposalsToInbox(job, {});
+          }
+        }
+      })
+      .catch(() => {});
   }, [token]);
 
   useEffect(() => {
     if (!token) return;
+    if (tab === 'inbox') {
+      loadLlmConfig();
+      loadCheckpointStats();
+    }
     if (tab === 'tools') loadToolsAndActivity();
     if (tab === 'settings' && settingsTab === 'llm') loadLlmConfig();
     if (tab === 'settings' && settingsTab === 'model') loadEmbedding();
@@ -475,14 +526,16 @@ function ConsoleShell({
       try {
         const job = await api<any>('/sessions/scan-job');
         setScanJob(job);
+        if (job.checkpointStats) setCheckpointStats(job.checkpointStats);
         syncJobProposalsToInbox(job, dismissedUids);
         if (!job.running) {
           setScanning(false);
           setScanMeta({ scanned: job.processed || 0, found: (job.proposals || []).length });
+          loadCheckpointStats();
           if ((job.proposals || []).length > 0) {
             message.success(`扫描完成：共提炼 ${job.proposals.length} 条候选（✨ LLM ${job.llmHits} 条 / 规则 ${job.ruleHits} 条）`);
           } else {
-            message.info(`扫描完成（共检查 ${job.processed} 个会话），暂无新增记忆`);
+            message.info(`扫描完成（检查 ${job.processed} 个会话，跳过已深扫 ${job.skippedCached || 0} 个），暂无新增记忆`);
           }
         }
       } catch {
@@ -498,9 +551,14 @@ function ConsoleShell({
       setScanning(true);
       const job = await api<any>('/sessions/scan-job', {
         method: 'POST',
-        body: JSON.stringify({ source: scanSource, maxSessions: scanMaxSessions }),
+        body: JSON.stringify({
+          source: scanSource,
+          maxSessions: scanMaxSessions,
+          incremental: scanIncremental,
+        }),
       });
       setScanJob(job);
+      setShowScanLogs(true);
       message.info(`已启动后台扫描（引擎：${job.engine}），结果将实时进入收件箱`);
     } catch (e: any) {
       setScanning(false);
@@ -1244,15 +1302,16 @@ function ConsoleShell({
                     <Select
                       value={scanMaxSessions}
                       onChange={setScanMaxSessions}
-                      style={{ width: 130 }}
+                      style={{ width: 136 }}
                       options={[
-                        { value: 15, label: '最近 15 会话' },
-                        { value: 40, label: '最近 40 会话' },
-                        { value: 80, label: '深度 80 会话' },
+                        { value: 20, label: '最近 20 会话' },
+                        { value: 60, label: '深度 60 会话' },
+                        { value: 200, label: '深度 200 会话' },
+                        { value: 0, label: '全部历史会话' },
                       ]}
                     />
                     <Button type="primary" icon={<Sparkles size={14} />} loading={scanning} onClick={scanIntoInbox}>
-                      扫描到收件箱
+                      开始深度扫描
                     </Button>
                     {scanning && (
                       <Button danger onClick={cancelScanJob}>停止扫描</Button>
@@ -1285,19 +1344,83 @@ function ConsoleShell({
                   </Space>
                 </div>
 
-                {scanJob && (scanJob.running || scanJob.processed > 0) && (
+                {!llmEnabled && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    style={{ marginBottom: 14, borderRadius: 12 }}
+                    message="当前为「离线规则快扫」模式（未启用精炼大模型）"
+                    description="离线规则仅提取显式报错/列表结论，可能遗漏长对话中的深层上下文。建议配置一个 OpenAI 兼容大模型以启用「分段精读」深度分析。"
+                    action={
+                      <Button
+                        size="small"
+                        type="primary"
+                        onClick={() => {
+                          setTab('settings');
+                          setSettingsTab('llm');
+                        }}
+                      >
+                        去配置大模型
+                      </Button>
+                    }
+                  />
+                )}
+
+                <Card size="small" style={{ marginBottom: 14 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                    <Space size={12} wrap>
+                      <Tooltip title="开启后跳过内容未变且已深扫过的会话；启用 LLM 后会自动补扫之前仅用规则扫过的历史会话">
+                        <Space size={6}>
+                          <Switch size="small" checked={scanIncremental} onChange={setScanIncremental} />
+                          <Text style={{ fontSize: 12.5 }}>增量断点续扫</Text>
+                        </Space>
+                      </Tooltip>
+                      <Divider type="vertical" />
+                      <Text type="secondary" style={{ fontSize: 12.5 }}>
+                        累计已深扫 <Text strong>{checkpointStats.totalScanned}</Text> 个会话
+                        （✨ LLM <Text strong>{checkpointStats.llmScanned}</Text> / 规则 {checkpointStats.ruleScanned}）
+                      </Text>
+                    </Space>
+                    <Space size={8}>
+                      {llmEnabled && (
+                        <Tag bordered={false} color="magenta">✨ 当前精读模型：{llmModel}</Tag>
+                      )}
+                      {checkpointStats.totalScanned > 0 && (
+                        <Popconfirm
+                          title="清空全部扫描断点记录？"
+                          description="清空后下次扫描将从头重新深度分析历史会话。"
+                          onConfirm={() => resetCheckpoints(false)}
+                          okText="清空重扫"
+                          cancelText="取消"
+                        >
+                          <Button size="small" type="text">重置扫描断点</Button>
+                        </Popconfirm>
+                      )}
+                    </Space>
+                  </div>
+                </Card>
+
+                {scanJob && (scanJob.running || scanJob.processed > 0 || (scanJob.logs || []).length > 0) && (
                   <Card size="small" style={{ marginBottom: 16 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
                       <Space size={8} wrap>
                         <Tag color={scanJob.engine?.startsWith('LLM') ? 'magenta' : 'blue'}>
                           {scanJob.engine?.startsWith('LLM') ? `✨ ${scanJob.engine}` : `⚙️ ${scanJob.engine}`}
                         </Tag>
+                        {scanJob.running && scanJob.chunkTotal > 0 && (
+                          <Tag color="purple">分段精读 {scanJob.chunkCurrent}/{scanJob.chunkTotal}</Tag>
+                        )}
                         <Text strong style={{ fontSize: 13 }}>{scanJob.currentLabel}</Text>
                       </Space>
                       <Space size={10}>
                         <Text type="secondary" style={{ fontSize: 12 }}>
-                          进度 {scanJob.processed}/{scanJob.total || '?'} · ✨ LLM 命中 {scanJob.llmHits} · 规则 {scanJob.ruleHits}
+                          会话 {scanJob.processed}/{scanJob.total || '?'}
+                          {scanJob.skippedCached > 0 ? `（跳过已深扫 ${scanJob.skippedCached}）` : ''}
+                          {' '}· ✨ LLM 命中 {scanJob.llmHits} · 规则 {scanJob.ruleHits}
                         </Text>
+                        <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setShowScanLogs((v) => !v)}>
+                          {showScanLogs ? '收起日志' : `展开分析日志 (${(scanJob.logs || []).length})`}
+                        </Button>
                         {!scanJob.running && (
                           <Button type="text" size="small" onClick={() => setScanJob(null)}>关闭</Button>
                         )}
@@ -1313,9 +1436,44 @@ function ConsoleShell({
                         type="warning"
                         showIcon
                         style={{ marginTop: 10 }}
-                        message={`大模型调用出现 ${scanJob.llmErrors} 次失败（已自动回退离线规则）`}
+                        message={`大模型调用出现 ${scanJob.llmErrors} 次异常`}
                         description={scanJob.lastLlmError}
                       />
+                    )}
+                    {showScanLogs && (scanJob.logs || []).length > 0 && (
+                      <div
+                        style={{
+                          marginTop: 10,
+                          maxHeight: 200,
+                          overflowY: 'auto',
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          background: isDark ? 'rgba(0,0,0,0.32)' : '#f8fafc',
+                          border: `1px solid ${borderColor}`,
+                          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                          fontSize: 11.5,
+                          lineHeight: 1.6,
+                        }}
+                      >
+                        {(scanJob.logs || []).slice().reverse().map((lg: any, i: number) => {
+                          const color =
+                            lg.level === 'hit'
+                              ? '#10b981'
+                              : lg.level === 'warn'
+                              ? '#f59e0b'
+                              : lg.level === 'skip'
+                              ? '#94a3b8'
+                              : isDark
+                              ? '#cbd5e1'
+                              : '#334155';
+                          return (
+                            <div key={`${lg.ts}-${i}`} style={{ color, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                              <span style={{ opacity: 0.6 }}>[{lg.ts}]</span>{' '}
+                              <span style={{ fontWeight: 600 }}>{lg.session}</span> · {lg.detail}
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </Card>
                 )}

@@ -37,7 +37,87 @@ struct ChatChoice {
 
 #[derive(Deserialize)]
 struct ChatMsg {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+}
+
+/// 统一调用 OpenAI 兼容 `/chat/completions`：
+/// - 兼容思考型模型（`glm-5.3`、`deepseek-reasoner` 等 `reasoning_content` + `content` 响应）；
+/// - 若网关不支持 `response_format: json_object`（返回 400/422），自动去掉该字段重试一次；
+/// - 捕获服务端真实错误体，避免只看到模糊状态码。
+fn post_chat_completion(
+    cfg: &LlmExtractorConfig,
+    sys_prompt: Option<&str>,
+    user_prompt: &str,
+    want_json: bool,
+    max_tokens: Option<u32>,
+    timeout_secs: u64,
+) -> Result<(String, Option<String>), String> {
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build();
+
+    let send_once = |use_json_format: bool| -> Result<(String, Option<String>), (Option<u16>, String)> {
+        let mut req = agent.post(&url).set("Content-Type", "application/json");
+        if let Some(k) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.set("Authorization", &format!("Bearer {}", k.trim()));
+        }
+        let mut messages = Vec::new();
+        if let Some(sp) = sys_prompt {
+            messages.push(serde_json::json!({ "role": "system", "content": sp }));
+        }
+        messages.push(serde_json::json!({ "role": "user", "content": user_prompt }));
+
+        let mut body = serde_json::json!({
+            "model": cfg.model,
+            "temperature": 0.1,
+            "messages": messages,
+        });
+        if use_json_format {
+            body["response_format"] = serde_json::json!({ "type": "json_object" });
+        }
+        if let Some(mt) = max_tokens {
+            body["max_tokens"] = serde_json::json!(mt);
+        }
+
+        match req.send_json(body) {
+            Ok(resp) => {
+                let parsed: ChatResp = resp
+                    .into_json()
+                    .map_err(|e| (None, format!("LLM HTTP JSON 解析失败: {e}")))?;
+                let msg = parsed
+                    .choices
+                    .into_iter()
+                    .next()
+                    .map(|c| c.message)
+                    .ok_or_else(|| (None, "LLM 返回 choices 为空".to_string()))?;
+                Ok((msg.content.unwrap_or_default(), msg.reasoning_content))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let detail = resp.into_string().unwrap_or_default();
+                let short: String = detail.trim().chars().take(240).collect();
+                Err((
+                    Some(code),
+                    if short.is_empty() {
+                        format!("LLM HTTP {code}")
+                    } else {
+                        format!("LLM HTTP {code}: {short}")
+                    },
+                ))
+            }
+            Err(e) => Err((None, format!("LLM 请求失败: {e}"))),
+        }
+    };
+
+    match send_once(want_json) {
+        Ok(ok) => Ok(ok),
+        Err((Some(400 | 422), _)) if want_json => send_once(false).map_err(|(_, msg)| msg),
+        Err((_, msg)) => Err(msg),
+    }
 }
 
 #[derive(Deserialize)]
@@ -95,28 +175,16 @@ impl LlmExtractor {
             ev_summary.join("\n")
         );
 
-        let url = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(3))
-            .timeout(Duration::from_secs(self.cfg.timeout_secs.max(10)))
-            .build();
-        let mut req = agent.post(&url).set("Content-Type", "application/json");
-        if let Some(k) = self.cfg.api_key.as_deref().filter(|s| !s.is_empty()) {
-            req = req.set("Authorization", &format!("Bearer {k}"));
-        }
-        let body = serde_json::json!({
-            "model": self.cfg.model,
-            "temperature": 0.1,
-            "response_format": { "type": "json_object" },
-            "messages": [
-                { "role": "system", "content": sys_prompt },
-                { "role": "user", "content": user_prompt }
-            ]
-        });
-        let resp = req.send_json(body).ok()?;
-        let parsed: ChatResp = resp.into_json().ok()?;
-        let raw = &parsed.choices.first()?.message.content;
-        parse_json_proposal(raw)
+        let (raw, _) = post_chat_completion(
+            &self.cfg,
+            Some(sys_prompt),
+            &user_prompt,
+            true,
+            None,
+            self.cfg.timeout_secs.max(45),
+        )
+        .ok()?;
+        parse_json_proposal(&raw)
     }
 }
 
@@ -184,8 +252,8 @@ pub fn parse_atomic_memories_json(raw: &str) -> Option<Vec<AtomicMemoryItemJson>
     None
 }
 
-/// 两段式 Stage-2：将压缩后的高信号会话摘要发给任意 OpenAI 兼容 LLM，提炼 0~5 条原子级高纯度工程记忆。
-/// 若网络/格式失败返回 Err(原因)，调用方可记录错误并决定是否回退离线规则引擎。
+/// 两段式 Stage-2：将清洗后的会话分段（可高达 10,000 字）送给 OpenAI 兼容 LLM，
+/// 深度提炼 0~6 条原子级高纯度工程记忆；支持思考型模型与非 `response_format` 网关。
 pub fn distill_transcript_with_llm_result(
     cfg: &LlmExtractorConfig,
     compressed_digest: &str,
@@ -193,74 +261,93 @@ pub fn distill_transcript_with_llm_result(
     repo_id: Option<&str>,
     existing: &[MemoryUnit],
 ) -> Result<Vec<DistillProposal>, String> {
+    distill_chunk_with_llm_result(cfg, compressed_digest, session_id, repo_id, existing, &[], None)
+}
+
+pub fn distill_chunk_with_llm_result(
+    cfg: &LlmExtractorConfig,
+    chunk_text: &str,
+    session_id: &str,
+    repo_id: Option<&str>,
+    existing: &[MemoryUnit],
+    extra_seen_titles: &[String],
+    chunk_meta: Option<(usize, usize)>,
+) -> Result<Vec<DistillProposal>, String> {
     if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
         return Err("未配置 LLM baseUrl 或 model".into());
     }
-    if compressed_digest.trim().len() < 40 {
+    if chunk_text.trim().chars().count() < 40 {
         return Ok(Vec::new());
     }
 
-    let existing_titles: Vec<String> = existing
+    let mut existing_titles: Vec<String> = existing
         .iter()
-        .take(15)
+        .take(20)
         .map(|m| format!("- {}", m.title))
         .collect();
+    for t in extra_seen_titles.iter().take(15) {
+        existing_titles.push(format!("- {t}"));
+    }
 
-    let sys_prompt = r#"你是「知微(Memoria)」高级工程记忆精炼专家。请从历史研发对话摘要中，提炼真正值得长期复用的「原子级工程记忆」。
+    let chunk_hint = chunk_meta
+        .map(|(i, n)| format!("（当前为长会话的第 {i}/{n} 分段，请仔细深读本段中的每个技术细节）"))
+        .unwrap_or_default();
 
-严格规则：
-1. 每条记忆必须只聚焦 1 个具体问题/避坑/工程方案（若一个会话解决了 3 个独立 bug，请拆成 3 条记忆；最多 5 条）。
-2. 宁缺毋滥！遇到以下情况必须返回 {"memories":[]}：
-   - 项目进度汇报/周报/迭代上线播报（如“第38次迭代已上线”）
-   - 一次性任务/分工/修图/闲聊/图片识别/探活测试
-   - 人为植入假错误测试修复流程
-   - 只有报错但没有具体修复方案
-3. 去语境重写：用精炼中文工程师口吻（每字段 1~2 句话），保留精准的文件名、函数名、报错码、参数值；严禁在不同字段重复粘贴同一句话。
-4. 仅输出严格 JSON：
-{"memories":[{"title":"15~32字精炼标题","memoryType":"TROUBLESHOOTING|EXPERIENCE|CONSTRAINT|CONVENTION","problem":"具体触发场景或报错现象","rootCause":"根本原因（无则null）","solution":"具体可执行的修复或工程做法","antiPattern":"反模式/绝对不要怎么做（无则null）","errorCodes":["可选错误码"],"techStack":["可选技术栈"]}]}"#;
+    let sys_prompt = r#"你是「知微(Memoria)」首席工程师级记忆精炼专家。你的任务是认真精读历史研发对话片段，挖掘所有值得在未来跨会话长期复用的「原子级工程记忆」。
+
+请重点挖掘这 4 类高价值知识：
+1. TROUBLESHOOTING（排障经验）：具体报错/异常现象、根因分析、实测有效的修复手段、工具链/构建/环境踩坑（如 Windows PowerShell 差异、VS Build Tools、SQLite 锁、路径编码、网关 400 等）。
+2. EXPERIENCE（架构与工程实战）：关键技术选型与权衡、性能优化、第三方 SDK/API/CLI 的真实内部机制或隐蔽差异、算法或提示词改进经验。
+3. CONSTRAINT（红线与约束）：不可违反的架构边界、兼容性约束、安全/脱敏规范、数据迁移注意事项。
+4. CONVENTION（工程规范与用户偏好）：用户明确表达的代码风格、交互要求、命名约定、构建/发布流程规范。
+
+严格质量要求：
+- 原子拆分：每条记忆严格聚焦 1 个独立知识点；若本段包含 3 个不同技术要点，必须拆成 3 条（最多 6 条）。
+- 保留硬核证据：尽量保留精准的文件名、函数/符号名、错误码、配置路径、命令参数、实测数值，不要泛泛而谈。
+- 去语境精炼：用专业中文工程师口吻，每个字段 1~3 句说清本质；problem / rootCause / solution / antiPattern 四个字段严格区分、禁止互相复制粘贴。
+- 宁缺毋滥：若本段纯粹是进度播报、闲聊、修图、无结果的单轮问候、或只有报错却无任何排查结论，请返回 {"memories":[]}。
+- 仅输出严格 JSON 对象，不要输出任何额外说明；若你是思考型模型，请保持思考简洁快速收敛，直接输出最终 JSON：
+{"memories":[{"title":"14~34字精准标题","memoryType":"TROUBLESHOOTING|EXPERIENCE|CONSTRAINT|CONVENTION","problem":"具体触发场景、需求背景或报错现象","rootCause":"根本原因或底层机制（无则null）","solution":"具体可执行的解决方案、配置做法或规范","antiPattern":"反模式/绝对不要怎么做（无则null）","errorCodes":["可选错误码"],"techStack":["可选技术栈"]}]}"#;
 
     let user_prompt = format!(
-        "## 所属项目\n{}\n\n## 已有记忆标题（避免重复提取）\n{}\n\n## 历史会话高信号摘要\n{}",
+        "## 所属项目\n{}\n{}\n\n## 已有或前序分段已提取的记忆标题（避免重复提取）\n{}\n\n## 历史会话内容\n{}",
         repo_id.unwrap_or("通用/未指定"),
+        chunk_hint,
         if existing_titles.is_empty() {
             "（无）".to_string()
         } else {
             existing_titles.join("\n")
         },
-        compressed_digest
+        chunk_text
     );
 
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        .timeout(Duration::from_secs(cfg.timeout_secs.max(45)))
-        .build();
-    let mut req = agent.post(&url).set("Content-Type", "application/json");
-    if let Some(k) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-        req = req.set("Authorization", &format!("Bearer {}", k.trim()));
-    }
-    let body = serde_json::json!({
-        "model": cfg.model,
-        "temperature": 0.1,
-        "response_format": { "type": "json_object" },
-        "messages": [
-            { "role": "system", "content": sys_prompt },
-            { "role": "user", "content": user_prompt }
-        ]
-    });
-    let resp = req.send_json(body).map_err(|e| format!("LLM 请求失败: {e}"))?;
-    let parsed: ChatResp = resp.into_json().map_err(|e| format!("LLM HTTP JSON 解析失败: {e}"))?;
-    let raw = parsed
-        .choices
-        .first()
-        .map(|c| c.message.content.as_str())
-        .ok_or_else(|| "LLM 返回 choices 为空".to_string())?;
-    let items = parse_atomic_memories_json(raw)
-        .ok_or_else(|| format!("LLM 未返回合法 JSON 结构: {}", raw.chars().take(120).collect::<String>()))?;
+    let (raw_content, reasoning) = post_chat_completion(
+        cfg,
+        Some(sys_prompt),
+        &user_prompt,
+        true,
+        None,
+        cfg.timeout_secs.max(180),
+    )?;
+    let items = if !raw_content.trim().is_empty() {
+        parse_atomic_memories_json(&raw_content).ok_or_else(|| {
+            format!(
+                "LLM 未返回合法 JSON 结构: {}",
+                raw_content.trim().chars().take(160).collect::<String>()
+            )
+        })?
+    } else if let Some(rc) = reasoning.as_deref().filter(|s| !s.trim().is_empty()) {
+        parse_atomic_memories_json(rc).ok_or_else(|| {
+            "模型仅返回思考过程(reasoning_content)而未输出正文 JSON（建议提高 max_tokens 或更换非思考模型）"
+                .to_string()
+        })?
+    } else {
+        return Err("LLM 返回内容为空".to_string());
+    };
 
     let pool = if repo_id.is_some() { Pool::L1Repo } else { Pool::L1Personal };
     let mut out = Vec::new();
-    for item in items.into_iter().take(5) {
+    for item in items.into_iter().take(6) {
         let title = item.title.trim().to_string();
         let problem = item.problem.trim().to_string();
         let solution = item.solution.trim().to_string();
@@ -351,32 +438,22 @@ pub fn refine_memory_with_llm(
         m.solution,
         m.anti_pattern.as_deref().unwrap_or("无")
     );
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        .timeout(Duration::from_secs(cfg.timeout_secs.max(40)))
-        .build();
-    let mut req = agent.post(&url).set("Content-Type", "application/json");
-    if let Some(k) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-        req = req.set("Authorization", &format!("Bearer {}", k.trim()));
-    }
-    let body = serde_json::json!({
-        "model": cfg.model,
-        "temperature": 0.1,
-        "response_format": { "type": "json_object" },
-        "messages": [
-            { "role": "system", "content": sys_prompt },
-            { "role": "user", "content": user_prompt }
-        ]
-    });
-    let resp = req.send_json(body).map_err(|e| format!("LLM 请求失败: {e}"))?;
-    let parsed: ChatResp = resp.into_json().map_err(|e| format!("响应解析失败: {e}"))?;
-    let raw = parsed
-        .choices
-        .first()
-        .map(|c| c.message.content.as_str())
-        .ok_or_else(|| "LLM 返回为空".to_string())?;
-    let cleaned = strip_code_fences(raw);
+    let (raw_content, reasoning) = post_chat_completion(
+        cfg,
+        Some(sys_prompt),
+        &user_prompt,
+        true,
+        None,
+        cfg.timeout_secs.max(120),
+    )?;
+    let raw = if !raw_content.trim().is_empty() {
+        raw_content
+    } else if let Some(rc) = reasoning.filter(|s| !s.trim().is_empty()) {
+        rc
+    } else {
+        return Err("LLM 返回为空".to_string());
+    };
+    let cleaned = strip_code_fences(&raw);
     serde_json::from_str::<AtomicMemoryItemJson>(cleaned)
         .or_else(|_| {
             if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
@@ -388,34 +465,27 @@ pub fn refine_memory_with_llm(
         .map_err(|e| format!("LLM 输出 JSON 解析失败: {e}"))
 }
 
-/// 测试 OpenAI 兼容 LLM 连通性与响应延迟。
+/// 测试 OpenAI 兼容 LLM 连通性与响应延迟（兼容思考型模型）。
 pub fn test_llm_connection(cfg: &LlmExtractorConfig) -> Result<(String, f64), String> {
     if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
         return Err("请先填写接口地址与模型名称".into());
     }
     let started = std::time::Instant::now();
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .build();
-    let mut req = agent.post(&url).set("Content-Type", "application/json");
-    if let Some(k) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
-        req = req.set("Authorization", &format!("Bearer {}", k.trim()));
-    }
-    let body = serde_json::json!({
-        "model": cfg.model,
-        "max_tokens": 16,
-        "temperature": 0,
-        "messages": [{ "role": "user", "content": "Reply OK" }]
-    });
-    let resp = req.send_json(body).map_err(|e| format!("请求失败: {e}"))?;
-    let parsed: ChatResp = resp.into_json().map_err(|e| format!("响应解析失败: {e}"))?;
-    let reply = parsed
-        .choices
-        .first()
-        .map(|c| c.message.content.trim().to_string())
-        .unwrap_or_default();
+    let (content, reasoning) = post_chat_completion(
+        cfg,
+        None,
+        "Reply with the single word OK.",
+        false,
+        Some(512),
+        30,
+    )?;
+    let reply = if !content.trim().is_empty() {
+        content.trim().chars().take(60).collect()
+    } else if reasoning.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        "OK（已识别思考型模型）".to_string()
+    } else {
+        "OK".to_string()
+    };
     Ok((reply, started.elapsed().as_secs_f64() * 1000.0))
 }
 

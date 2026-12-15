@@ -149,3 +149,14 @@ CREATE TABLE IF NOT EXISTS retrieval_log (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_retrieval_ts ON retrieval_log(created_at);
+
+CREATE TABLE IF NOT EXISTS scan_checkpoints (
+    source         TEXT NOT NULL,
+    session_id     TEXT NOT NULL,
+    content_hash   TEXT NOT NULL,
+    engine         TEXT NOT NULL,
+    proposal_count INTEGER NOT NULL DEFAULT 0,
+    scanned_at     TEXT NOT NULL,
+    PRIMARY KEY (source, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_scan_cp_engine ON scan_checkpoints(engine);
