@@ -29,9 +29,11 @@ use memoria_core::{
     MemoryUnit, Pool, VerificationStatus,
 };
 use memoria_distill::conflict::detect_near_conflicts;
-use memoria_distill::llm::{test_llm_connection, ActiveExtractor, LlmExtractor, LlmExtractorConfig};
+use memoria_distill::llm::{
+    refine_memory_with_llm, test_llm_connection, ActiveExtractor, LlmExtractor, LlmExtractorConfig,
+};
 use memoria_distill::skill::synthesize_skill;
-use memoria_distill::transcript::distill_transcript_with_optional_llm;
+use memoria_distill::transcript::{distill_transcript_detailed, distill_transcript_with_optional_llm};
 use memoria_distill::{DistillOp, MemoryExtractor, RuleExtractor};
 use memoria_embedding::{EmbeddingConfig, EmbeddingWorker, HttpReranker, Reranker};
 use memoria_governance::{evaluate_promotion, PromotionPolicy, PromotionStage};
@@ -118,6 +120,22 @@ struct Args {
     upstream_llm_key: Option<String>,
 }
 
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScanJobState {
+    pub running: bool,
+    pub cancelled: bool,
+    pub engine: String,
+    pub total: usize,
+    pub processed: usize,
+    pub current_label: String,
+    pub llm_hits: usize,
+    pub rule_hits: usize,
+    pub llm_errors: usize,
+    pub last_llm_error: Option<String>,
+    pub proposals: Vec<serde_json::Value>,
+}
+
 pub(crate) struct AppState {
     pub(crate) store: LocalStore,
     pub(crate) embedder: Arc<EmbeddingWorker>,
@@ -132,6 +150,7 @@ pub(crate) struct AppState {
     pub(crate) token: String,
     pub(crate) port: u16,
     pub(crate) started_at: chrono::DateTime<Utc>,
+    pub(crate) scan_job: Arc<std::sync::Mutex<ScanJobState>>,
 }
 
 #[derive(Serialize)]
@@ -278,6 +297,7 @@ async fn main() -> anyhow::Result<()> {
         token: token.clone(),
         port: args.port,
         started_at: Utc::now(),
+        scan_job: Arc::new(std::sync::Mutex::new(ScanJobState::default())),
     });
 
     // 后台任务 1：定时空闲卸载 Embedding 模型（资源控制）
@@ -351,6 +371,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/memories/{id}/evidence", post(add_evidence))
         .route("/memories/{id}/feedback", post(feedback_memory))
         .route("/memories/{id}/synthesize-skill", post(synthesize_local_skill))
+        .route("/memories/{id}/refine", post(refine_local_memory))
         .route("/retrieve", post(retrieve_memories))
         .route("/search/explain", post(explain_search))
         .route("/events", post(ingest_event))
@@ -361,6 +382,8 @@ async fn main() -> anyhow::Result<()> {
             post(import_export_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/sessions/scan-local", post(scan_local_cli_sessions))
+        .route("/sessions/scan-job", get(get_scan_job).post(start_scan_job))
+        .route("/sessions/scan-job/cancel", post(cancel_scan_job))
         .route("/sessions/{session_id}/distill", post(distill_existing_session))
         .route("/demo/seed", post(seed_demo_memories))
         .route("/embedding/status", get(embedding_status))
@@ -2841,4 +2864,283 @@ fn strip_simple_html(html: &str) -> String {
         }
     }
     out
+}
+
+// ============================================================================
+// 后台流式扫描任务（支持首次安装慢扫 + LLM 实时进度 + 随时停止）& 单条 AI 精炼重写
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StartScanJobReq {
+    source: Option<String>,
+    max_sessions: Option<usize>,
+}
+
+async fn get_scan_job(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let snap = st.scan_job.lock().map(|g| g.clone()).unwrap_or_default();
+    Json(snap)
+}
+
+async fn cancel_scan_job(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Ok(mut g) = st.scan_job.lock() {
+        g.cancelled = true;
+    }
+    Json(json!({ "cancelled": true }))
+}
+
+async fn start_scan_job(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<StartScanJobReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    {
+        let g = st
+            .scan_job
+            .lock()
+            .map_err(|_| ApiError::internal(anyhow::anyhow!("lock")))?;
+        if g.running {
+            return Ok((StatusCode::ACCEPTED, Json(g.clone())));
+        }
+    }
+    let source = req.source.unwrap_or_else(|| "all".into());
+    let max_sessions = req.max_sessions.unwrap_or(40).clamp(5, 120);
+    let st2 = st.clone();
+
+    let active_llm_preview = {
+        let st_c = st.clone();
+        tokio::task::spawn_blocking(move || load_active_llm_config(&st_c.store))
+            .await
+            .ok()
+            .flatten()
+    };
+    let engine_label = active_llm_preview
+        .as_ref()
+        .map(|c| format!("LLM ({})", c.model))
+        .unwrap_or_else(|| "离线原子规则引擎".into());
+
+    if let Ok(mut g) = st.scan_job.lock() {
+        *g = ScanJobState {
+            running: true,
+            cancelled: false,
+            engine: engine_label,
+            total: 0,
+            processed: 0,
+            current_label: "正在收集本机会话列表...".into(),
+            llm_hits: 0,
+            rule_hits: 0,
+            llm_errors: 0,
+            last_llm_error: None,
+            proposals: Vec::new(),
+        };
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let home = dirs::home_dir().unwrap_or_default();
+        let existing = st2
+            .store
+            .list_memories(&st2.user_id, &MemoryFilter::default())
+            .unwrap_or_default();
+        let active_llm = load_active_llm_config(&st2.store);
+
+        let mut queue: Vec<(String, String, String, Option<String>, String)> = Vec::new();
+
+        let mut roots = Vec::new();
+        if source == "all" || source == "claude" {
+            roots.push(("Claude Code", home.join(".claude").join("projects"), false));
+        }
+        if source == "all" || source == "codeagent" {
+            roots.push(("CodeAgentCLI", home.join(".cac").join("projects"), false));
+        }
+        if (source == "all" || source == "codex" || source == "chatgpt")
+            && !home.join(".codex").join("state_5.sqlite").is_file()
+        {
+            roots.push(("Codex CLI", home.join(".codex").join("sessions"), false));
+        }
+        if source == "all" || source == "antigravity" {
+            roots.push(("Antigravity", home.join(".gemini").join("antigravity").join("brain"), true));
+        }
+        for (label, root, only_tr) in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            for path in walk_local_jsonl(&root, 15, only_tr) {
+                let content = read_jsonl_capped(&path, 2 * 1024 * 1024, 64 * 1024);
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let sid = if only_tr {
+                    path.ancestors()
+                        .nth(3)
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .map(|s| format!("ag-{}", &s[..s.len().min(12)]))
+                        .unwrap_or_else(|| format!("scan-{}", &new_id()[..8]))
+                } else {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("scan-{}", &new_id()[..8]))
+                };
+                queue.push((label.into(), sid.clone(), sid, None, content));
+            }
+        }
+
+        if source == "all" || source == "opencode" {
+            let oc_db = home.join(".local").join("share").join("opencode").join("opencode.db");
+            if oc_db.is_file() {
+                let lim = if source == "opencode" { max_sessions } else { (max_sessions / 2).max(10) };
+                for (sid, title, dir, transcript) in read_opencode_sessions(&oc_db, lim) {
+                    let repo = std::path::Path::new(&dir)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    queue.push(("OpenCode".into(), sid, title, repo, transcript));
+                }
+            }
+        }
+
+        if source == "all" || source == "codex" || source == "chatgpt" {
+            let codex_dir = home.join(".codex");
+            if codex_dir.join("state_5.sqlite").is_file()
+                && codex_dir.join("thread_history_1.sqlite").is_file()
+            {
+                let lim = if source == "codex" || source == "chatgpt" {
+                    max_sessions
+                } else {
+                    (max_sessions / 2).max(12)
+                };
+                for (tid, title, cwd, transcript) in read_codex_sqlite_threads(&codex_dir, lim) {
+                    let repo = infer_repo_from_cwd(&cwd);
+                    queue.push(("ChatGPT / Codex".into(), tid, title, repo, transcript));
+                }
+            }
+        }
+
+        queue.truncate(max_sessions);
+        let total = queue.len();
+        if let Ok(mut g) = st2.scan_job.lock() {
+            g.total = total;
+        }
+
+        for (idx, (src_label, sid, title, repo_opt, raw)) in queue.into_iter().enumerate() {
+            if st2.scan_job.lock().map(|g| g.cancelled).unwrap_or(true) {
+                break;
+            }
+            let display_title = title.lines().next().unwrap_or(&sid).trim();
+            let short_disp: String = display_title.chars().take(34).collect();
+            if let Ok(mut g) = st2.scan_job.lock() {
+                g.current_label = format!("[{src_label}] {short_disp}");
+            }
+
+            let mut outcome = distill_transcript_detailed(
+                &raw,
+                &st2.user_id,
+                &sid,
+                repo_opt.as_deref(),
+                &existing,
+                active_llm.as_ref(),
+            );
+            let is_single_non_atomic = outcome.proposals.len() == 1
+                && !outcome.proposals[0]
+                    .draft
+                    .tags
+                    .iter()
+                    .any(|t| t == "atomic" || t == "llm-distilled");
+            for p in &mut outcome.proposals {
+                sanitize_draft(&mut p.draft);
+                if is_single_non_atomic
+                    && display_title.chars().count() >= 6
+                    && !display_title.starts_with("测试")
+                {
+                    let (san_t, _) = sanitize(&short_disp);
+                    p.draft.title = format!("{src_label} · {san_t}");
+                }
+            }
+
+            if let Ok(mut g) = st2.scan_job.lock() {
+                g.processed = idx + 1;
+                if let Some(err) = outcome.llm_error {
+                    g.llm_errors += 1;
+                    g.last_llm_error = Some(err);
+                }
+                for p in outcome.proposals {
+                    if p.operation == DistillOp::Noop {
+                        continue;
+                    }
+                    if outcome.used_llm {
+                        g.llm_hits += 1;
+                    } else {
+                        g.rule_hits += 1;
+                    }
+                    g.proposals.push(json!({
+                        "source": src_label,
+                        "sessionId": sid,
+                        "usedLlm": outcome.used_llm,
+                        "proposal": p,
+                    }));
+                }
+            }
+        }
+
+        if let Ok(mut g) = st2.scan_job.lock() {
+            g.running = false;
+            g.current_label = if g.cancelled {
+                "已手动停止扫描".into()
+            } else {
+                format!("扫描完成（共处理 {}/{} 个会话）", g.processed, g.total)
+            };
+        }
+    });
+
+    let snap = st.scan_job.lock().map(|g| g.clone()).unwrap_or_default();
+    Ok((StatusCode::ACCEPTED, Json(snap)))
+}
+
+/// 一键用已配置的精炼大模型重写一条已有记忆（去噪、去重、提纯）并递增版本重算向量。
+async fn refine_local_memory(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let st2 = st.clone();
+    let updated = tokio::task::spawn_blocking(move || -> Result<MemoryUnit, ApiError> {
+        let cfg = load_active_llm_config(&st2.store).ok_or_else(|| {
+            ApiError::bad("尚未开启精炼大模型：请先到「系统设置 → 精炼大模型」配置并打开开关")
+        })?;
+        let Some(mut orig) = st2
+            .store
+            .get_memory(&st2.user_id, &id)
+            .map_err(ApiError::internal)?
+        else {
+            return Err(ApiError::not_found("记忆不存在"));
+        };
+        let refined = refine_memory_with_llm(&cfg, &orig).map_err(ApiError::bad)?;
+        let mut tags = orig.tags.clone();
+        if !tags.iter().any(|t| t == "llm-distilled") {
+            tags.push("llm-distilled".into());
+        }
+        let patch = MemoryPatch {
+            title: (!refined.title.trim().is_empty()).then(|| sanitize(refined.title.trim()).0),
+            problem: (!refined.problem.trim().is_empty()).then(|| sanitize(refined.problem.trim()).0),
+            root_cause: refined
+                .root_cause
+                .map(|s| sanitize(s.trim()).0)
+                .filter(|s| !s.is_empty()),
+            solution: (!refined.solution.trim().is_empty())
+                .then(|| sanitize(refined.solution.trim()).0),
+            anti_pattern: refined
+                .anti_pattern
+                .map(|s| sanitize(s.trim()).0)
+                .filter(|s| !s.is_empty()),
+            tags: Some(tags),
+            ..Default::default()
+        };
+        orig.apply_patch(patch).map_err(|e| ApiError::bad(e.to_string()))?;
+        st2.store.upsert_memory(&orig).map_err(ApiError::internal)?;
+        maybe_index_vector(&st2, &orig);
+        Ok(orig)
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    Ok(Json(updated))
 }

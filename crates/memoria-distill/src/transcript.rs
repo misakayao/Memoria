@@ -13,8 +13,17 @@ use memoria_core::{
 };
 use serde_json::{json, Value};
 
-use crate::llm::{distill_transcript_with_llm, LlmExtractorConfig};
+use crate::llm::{distill_transcript_with_llm_result, LlmExtractorConfig};
 use crate::{decide_dedup, DistillProposal, Fingerprints, MemoryExtractor, RuleExtractor};
+
+/// 提炼结果（含使用的引擎名称与 LLM 回退错误，便于前端可视化提示）。
+#[derive(Debug, Clone)]
+pub struct DistillOutcome {
+    pub events: Vec<AgentEvent>,
+    pub proposals: Vec<DistillProposal>,
+    pub used_llm: bool,
+    pub llm_error: Option<String>,
+}
 
 /// 解析任意历史会话文本，返回转换后的 L0 事件与候选记忆提议（纯离线模式）。
 pub fn distill_transcript(
@@ -24,12 +33,11 @@ pub fn distill_transcript(
     repo_id: Option<&str>,
     existing: &[MemoryUnit],
 ) -> (Vec<AgentEvent>, Vec<DistillProposal>) {
-    distill_transcript_with_optional_llm(raw, user_id, session_id, repo_id, existing, None)
+    let o = distill_transcript_detailed(raw, user_id, session_id, repo_id, existing, None);
+    (o.events, o.proposals)
 }
 
-/// 两段式历史会话提炼：
-/// - Stage 1：本地流式解析 + 降噪 + 一次性周报/修图/测试拦截 + 高信号摘要压缩；
-/// - Stage 2：若配置了 LLM 则调用大模型提炼 0~5 条原子级记忆（失败自动回退离线原子引擎）。
+/// 两段式历史会话提炼（兼容旧签名）。
 pub fn distill_transcript_with_optional_llm(
     raw: &str,
     user_id: &str,
@@ -38,33 +46,68 @@ pub fn distill_transcript_with_optional_llm(
     existing: &[MemoryUnit],
     llm_cfg: Option<&LlmExtractorConfig>,
 ) -> (Vec<AgentEvent>, Vec<DistillProposal>) {
+    let o = distill_transcript_detailed(raw, user_id, session_id, repo_id, existing, llm_cfg);
+    (o.events, o.proposals)
+}
+
+/// 两段式历史会话提炼（详细返回：明确告知走了 LLM 还是回退了规则，以及 LLM 报错原因）。
+pub fn distill_transcript_detailed(
+    raw: &str,
+    user_id: &str,
+    session_id: &str,
+    repo_id: Option<&str>,
+    existing: &[MemoryUnit],
+    llm_cfg: Option<&LlmExtractorConfig>,
+) -> DistillOutcome {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return (Vec::new(), Vec::new());
+        return DistillOutcome {
+            events: Vec::new(),
+            proposals: Vec::new(),
+            used_llm: false,
+            llm_error: None,
+        };
     }
 
     // 格式 1：标准 AgentEvent[] JSON
     if trimmed.starts_with('[') {
         if let Ok(events) = serde_json::from_str::<Vec<AgentEvent>>(trimmed) {
             let props = RuleExtractor::new().extract(&events, existing);
-            return (events, props);
+            return DistillOutcome {
+                events,
+                proposals: props,
+                used_llm: false,
+                llm_error: None,
+            };
         }
     }
 
     // 格式 2：Claude Code / CodeAgentCLI / Codex / Antigravity JSONL 会话
     if trimmed.lines().next().map(|l| l.trim_start().starts_with('{')).unwrap_or(false) {
         let (events, turns) = parse_jsonl_turns(trimmed, user_id, session_id, repo_id);
-        let props = if !turns.is_empty() {
+        if !turns.is_empty() {
             let combined = turns.join("\n\n");
-            distill_conversation_text(&combined, session_id, repo_id, existing, llm_cfg)
-        } else {
-            RuleExtractor::new().extract(&events, existing)
+            let (proposals, used_llm, llm_error) =
+                distill_conversation_text(&combined, session_id, repo_id, existing, llm_cfg);
+            return DistillOutcome {
+                events,
+                proposals,
+                used_llm,
+                llm_error,
+            };
+        }
+        let proposals = RuleExtractor::new().extract(&events, existing);
+        return DistillOutcome {
+            events,
+            proposals,
+            used_llm: false,
+            llm_error: None,
         };
-        return (events, props);
     }
 
     // 格式 3：自由格式 Markdown / 纯文本对话或排障日志
-    let props = distill_conversation_text(trimmed, session_id, repo_id, existing, llm_cfg);
+    let (proposals, used_llm, llm_error) =
+        distill_conversation_text(trimmed, session_id, repo_id, existing, llm_cfg);
     let ev = AgentEvent {
         event_id: new_id(),
         user_id: user_id.to_string(),
@@ -77,7 +120,12 @@ pub fn distill_transcript_with_optional_llm(
         timestamp: Utc::now(),
         payload: json!({ "source": "transcript-import", "chars": trimmed.len() }),
     };
-    (vec![ev], props)
+    DistillOutcome {
+        events: vec![ev],
+        proposals,
+        used_llm,
+        llm_error,
+    }
 }
 
 fn distill_conversation_text(
@@ -86,30 +134,35 @@ fn distill_conversation_text(
     repo_id: Option<&str>,
     existing: &[MemoryUnit],
     llm_cfg: Option<&LlmExtractorConfig>,
-) -> Vec<DistillProposal> {
+) -> (Vec<DistillProposal>, bool, Option<String>) {
     // Stage 1：会话级价值粗筛（直接拦截进度周报、修图闲聊、人为注错测试）
     if is_non_reusable_session(text) {
-        return Vec::new();
+        return (Vec::new(), llm_cfg.is_some(), None);
     }
 
     // Stage 2A：如果用户配置了精炼大模型，压缩高信号摘要后交由 LLM 输出 0~5 条原子记忆
+    let mut llm_err: Option<String> = None;
     if let Some(cfg) = llm_cfg {
         let digest = build_compressed_digest(text, 5500);
-        if let Some(llm_props) =
-            distill_transcript_with_llm(cfg, &digest, session_id, repo_id, existing)
-        {
-            return llm_props;
+        match distill_transcript_with_llm_result(cfg, &digest, session_id, repo_id, existing) {
+            Ok(llm_props) => return (llm_props, true, None),
+            Err(e) => {
+                llm_err = Some(e);
+            }
         }
     }
 
     // Stage 2B：离线原子规则引擎
-    // 优先拆分结构化编号总结（如 “1. **xxx** — 原因... 改用...”），拆成多条精准原子记忆
     let atomic = extract_atomic_bullet_memories(text, session_id, repo_id, existing);
     if !atomic.is_empty() {
-        return atomic;
+        return (atomic, false, llm_err);
     }
 
-    extract_from_conversation(text, session_id, repo_id, existing)
+    (
+        extract_from_conversation(text, session_id, repo_id, existing),
+        false,
+        llm_err,
+    )
 }
 
 fn parse_jsonl_turns(

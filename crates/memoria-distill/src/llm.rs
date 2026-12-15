@@ -137,7 +137,7 @@ fn strip_code_fences(raw: &str) -> &str {
     t
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AtomicMemoryItemJson {
     #[serde(default)]
@@ -185,16 +185,19 @@ pub fn parse_atomic_memories_json(raw: &str) -> Option<Vec<AtomicMemoryItemJson>
 }
 
 /// 两段式 Stage-2：将压缩后的高信号会话摘要发给任意 OpenAI 兼容 LLM，提炼 0~5 条原子级高纯度工程记忆。
-/// 若网络/格式失败返回 None（调用方自动回退到离线规则引擎）。
-pub fn distill_transcript_with_llm(
+/// 若网络/格式失败返回 Err(原因)，调用方可记录错误并决定是否回退离线规则引擎。
+pub fn distill_transcript_with_llm_result(
     cfg: &LlmExtractorConfig,
     compressed_digest: &str,
     session_id: &str,
     repo_id: Option<&str>,
     existing: &[MemoryUnit],
-) -> Option<Vec<DistillProposal>> {
-    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() || compressed_digest.trim().len() < 40 {
-        return None;
+) -> Result<Vec<DistillProposal>, String> {
+    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        return Err("未配置 LLM baseUrl 或 model".into());
+    }
+    if compressed_digest.trim().len() < 40 {
+        return Ok(Vec::new());
     }
 
     let existing_titles: Vec<String> = existing
@@ -229,8 +232,8 @@ pub fn distill_transcript_with_llm(
 
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(4))
-        .timeout(Duration::from_secs(cfg.timeout_secs.max(25)))
+        .timeout_connect(Duration::from_secs(6))
+        .timeout(Duration::from_secs(cfg.timeout_secs.max(45)))
         .build();
     let mut req = agent.post(&url).set("Content-Type", "application/json");
     if let Some(k) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -245,10 +248,15 @@ pub fn distill_transcript_with_llm(
             { "role": "user", "content": user_prompt }
         ]
     });
-    let resp = req.send_json(body).ok()?;
-    let parsed: ChatResp = resp.into_json().ok()?;
-    let raw = &parsed.choices.first()?.message.content;
-    let items = parse_atomic_memories_json(raw)?;
+    let resp = req.send_json(body).map_err(|e| format!("LLM 请求失败: {e}"))?;
+    let parsed: ChatResp = resp.into_json().map_err(|e| format!("LLM HTTP JSON 解析失败: {e}"))?;
+    let raw = parsed
+        .choices
+        .first()
+        .map(|c| c.message.content.as_str())
+        .ok_or_else(|| "LLM 返回 choices 为空".to_string())?;
+    let items = parse_atomic_memories_json(raw)
+        .ok_or_else(|| format!("LLM 未返回合法 JSON 结构: {}", raw.chars().take(120).collect::<String>()))?;
 
     let pool = if repo_id.is_some() { Pool::L1Repo } else { Pool::L1Personal };
     let mut out = Vec::new();
@@ -306,7 +314,78 @@ pub fn distill_transcript_with_llm(
             reason,
         });
     }
-    Some(out)
+    Ok(out)
+}
+
+pub fn distill_transcript_with_llm(
+    cfg: &LlmExtractorConfig,
+    compressed_digest: &str,
+    session_id: &str,
+    repo_id: Option<&str>,
+    existing: &[MemoryUnit],
+) -> Option<Vec<DistillProposal>> {
+    distill_transcript_with_llm_result(cfg, compressed_digest, session_id, repo_id, existing).ok()
+}
+
+/// 用配置的 LLM 将一条已有记忆（例如粗糙的规则摘录）重写精炼成高质量、无重复的工程卡片。
+pub fn refine_memory_with_llm(
+    cfg: &LlmExtractorConfig,
+    m: &MemoryUnit,
+) -> Result<AtomicMemoryItemJson, String> {
+    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        return Err("请先在「系统设置 → 精炼大模型」配置并开启大模型".into());
+    }
+    let sys_prompt = r#"你是「知微(Memoria)」工程记忆编辑专家。请将下面一条原始工程记忆去噪、去重、精炼改写为高密度工程知识卡片。
+要求：
+1. 保留所有关键文件名、函数名、报错码、参数和量化指标，删除口语废话和重复句子；
+2. problem / rootCause / solution / antiPattern 四个字段语义严格区分、互不重复，每个字段 1~2 句精炼中文；
+3. 仅输出严格 JSON 对象：
+{"title":"12~30字精准标题","memoryType":"TROUBLESHOOTING|EXPERIENCE|CONSTRAINT|CONVENTION","problem":"...","rootCause":"...或null","solution":"...","antiPattern":"...或null","errorCodes":[],"techStack":[]}"#;
+
+    let user_prompt = format!(
+        "原标题：{}\n项目：{}\n原问题：{}\n原根因：{}\n原解法：{}\n原避坑：{}",
+        m.title,
+        m.scope.repo_id.as_deref().unwrap_or("通用"),
+        m.problem,
+        m.root_cause.as_deref().unwrap_or("无"),
+        m.solution,
+        m.anti_pattern.as_deref().unwrap_or("无")
+    );
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout(Duration::from_secs(cfg.timeout_secs.max(40)))
+        .build();
+    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    if let Some(k) = cfg.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {}", k.trim()));
+    }
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "temperature": 0.1,
+        "response_format": { "type": "json_object" },
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    let resp = req.send_json(body).map_err(|e| format!("LLM 请求失败: {e}"))?;
+    let parsed: ChatResp = resp.into_json().map_err(|e| format!("响应解析失败: {e}"))?;
+    let raw = parsed
+        .choices
+        .first()
+        .map(|c| c.message.content.as_str())
+        .ok_or_else(|| "LLM 返回为空".to_string())?;
+    let cleaned = strip_code_fences(raw);
+    serde_json::from_str::<AtomicMemoryItemJson>(cleaned)
+        .or_else(|_| {
+            if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
+                serde_json::from_str::<AtomicMemoryItemJson>(&cleaned[s..=e])
+            } else {
+                Err(serde_json::from_str::<AtomicMemoryItemJson>("").unwrap_err())
+            }
+        })
+        .map_err(|e| format!("LLM 输出 JSON 解析失败: {e}"))
 }
 
 /// 测试 OpenAI 兼容 LLM 连通性与响应延迟。

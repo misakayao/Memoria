@@ -18,6 +18,7 @@ import {
   Menu,
   Modal,
   Popconfirm,
+  Progress,
   Row,
   Segmented,
   Select,
@@ -87,6 +88,7 @@ interface Memory {
   positiveFeedback?: number;
   negativeFeedback?: number;
   version: number;
+  tags?: string[];
   scope: { repoId?: string; errorCodes: string[]; techStack: string[] };
 }
 
@@ -94,6 +96,7 @@ interface InboxItem {
   uid: string;
   source: string;
   sessionId: string;
+  usedLlm?: boolean;
   operation: string;
   title: string;
   repoId: string;
@@ -231,14 +234,18 @@ function ConsoleShell({
   const [activity, setActivity] = useState<{ recentMemories: any[]; recentSessions: any[] } | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
 
-  // 2. 收件箱
+  // 2. 收件箱（支持后台慢扫 + 实时进度条 + 边扫边审）
   const [scanSource, setScanSource] = useState('all');
+  const [scanMaxSessions, setScanMaxSessions] = useState(40);
   const [scanning, setScanning] = useState(false);
+  const [scanJob, setScanJob] = useState<any>(null);
   const [inbox, setInbox] = useState<InboxItem[]>([]);
+  const [dismissedUids, setDismissedUids] = useState<Record<string, boolean>>({});
   const [selectedInboxUid, setSelectedInboxUid] = useState<string | null>(null);
   const [scanMeta, setScanMeta] = useState<{ scanned: number; found: number } | null>(null);
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [importingFile, setImportingFile] = useState(false);
+  const [refiningId, setRefiningId] = useState<string | null>(null);
   const [retroName, setRetroName] = useState('');
   const [retroRepo, setRetroRepo] = useState('');
   const [retroContent, setRetroContent] = useState('');
@@ -429,44 +436,98 @@ function ConsoleShell({
     }
   };
 
+  const syncJobProposalsToInbox = (job: any, dismissed: Record<string, boolean>) => {
+    const items: InboxItem[] = (job.proposals || [])
+      .map((x: any, idx: number) => {
+        const d = x.proposal?.draft || {};
+        const uid = `job-${x.sessionId}-${idx}`;
+        return {
+          uid,
+          source: x.source || '本机历史',
+          sessionId: x.sessionId || '',
+          usedLlm: !!x.usedLlm || (d.tags || []).includes('llm-distilled'),
+          operation: x.proposal?.operation || 'ADD',
+          title: d.title || '未命名经验',
+          repoId: d.repoId || '',
+          memoryType: d.memoryType || 'EXPERIENCE',
+          problem: d.problem || '',
+          rootCause: d.rootCause || '',
+          solution: d.solution || '',
+          antiPattern: d.antiPattern || '',
+          errorCodes: d.errorCodes || [],
+        };
+      })
+      .filter((it: InboxItem) => !dismissed[it.uid]);
+    setInbox((prev) => {
+      const manualItems = prev.filter((x) => !x.uid.startsWith('job-'));
+      const editedMap = new Map(prev.map((x) => [x.uid, x]));
+      const merged = items.map((it) => {
+        const old = editedMap.get(it.uid);
+        return old?.editing ? old : it;
+      });
+      return [...manualItems, ...merged];
+    });
+  };
+
+  useEffect(() => {
+    if (!token || !scanning) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const job = await api<any>('/sessions/scan-job');
+        setScanJob(job);
+        syncJobProposalsToInbox(job, dismissedUids);
+        if (!job.running) {
+          setScanning(false);
+          setScanMeta({ scanned: job.processed || 0, found: (job.proposals || []).length });
+          if ((job.proposals || []).length > 0) {
+            message.success(`扫描完成：共提炼 ${job.proposals.length} 条候选（✨ LLM ${job.llmHits} 条 / 规则 ${job.ruleHits} 条）`);
+          } else {
+            message.info(`扫描完成（共检查 ${job.processed} 个会话），暂无新增记忆`);
+          }
+        }
+      } catch {
+        /* ignore transient poll */
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [token, scanning, dismissedUids]);
+
   const scanIntoInbox = async () => {
     try {
+      setDismissedUids({});
       setScanning(true);
-      const res = await api<any>('/sessions/scan-local', {
+      const job = await api<any>('/sessions/scan-job', {
         method: 'POST',
-        body: JSON.stringify({ source: scanSource, commit: false }),
+        body: JSON.stringify({ source: scanSource, maxSessions: scanMaxSessions }),
       });
-      setScanMeta({ scanned: res.scannedFiles || 0, found: res.proposalCount || 0 });
-      const items: InboxItem[] = (res.proposals || [])
-        .filter((x: any) => x.proposal?.operation !== 'NOOP')
-        .map((x: any, idx: number) => {
-          const d = x.proposal?.draft || {};
-          return {
-            uid: `${x.sessionId}-${idx}-${Date.now()}`,
-            source: x.source || '本机历史',
-            sessionId: x.sessionId || '',
-            operation: x.proposal?.operation || 'ADD',
-            title: d.title || '未命名经验',
-            repoId: d.repoId || '',
-            memoryType: d.memoryType || 'EXPERIENCE',
-            problem: d.problem || '',
-            rootCause: d.rootCause || '',
-            solution: d.solution || '',
-            antiPattern: d.antiPattern || '',
-            errorCodes: d.errorCodes || [],
-          };
-        });
-      setInbox(items);
-      setSelectedInboxUid(items[0]?.uid || null);
-      if (items.length === 0) {
-        message.info(`已检查 ${res.scannedFiles} 个会话，所有高价值经验均已入库`);
-      } else {
-        message.success(`扫描发现 ${items.length} 条待审新经验`);
-      }
+      setScanJob(job);
+      message.info(`已启动后台扫描（引擎：${job.engine}），结果将实时进入收件箱`);
+    } catch (e: any) {
+      setScanning(false);
+      message.error(e.message);
+    }
+  };
+
+  const cancelScanJob = async () => {
+    try {
+      await api('/sessions/scan-job/cancel', { method: 'POST' });
+      message.info('正在停止扫描...');
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleRefineMemory = async (id: string) => {
+    try {
+      setRefiningId(id);
+      await api(`/memories/${id}/refine`, { method: 'POST' });
+      message.success('大模型精炼重写完成，版本已更新！');
+      setDrawerData(await api<any>(`/memories/${id}`));
+      await loadMemories();
     } catch (e: any) {
       message.error(e.message);
     } finally {
-      setScanning(false);
+      setRefiningId(null);
     }
   };
 
@@ -571,9 +632,12 @@ function ConsoleShell({
           solution: item.solution,
           antiPattern: item.antiPattern || null,
           errorCodes: item.errorCodes,
-          tags: ['inbox-approved', item.source.toLowerCase()],
+          tags: item.usedLlm
+            ? ['inbox-approved', 'llm-distilled', item.source.toLowerCase()]
+            : ['inbox-approved', item.source.toLowerCase()],
         }),
       });
+      setDismissedUids((d) => ({ ...d, [item.uid]: true }));
       setInbox((prev) => {
         const next = prev.filter((x) => x.uid !== item.uid);
         if (selectedInboxUid === item.uid) setSelectedInboxUid(next[0]?.uid || null);
@@ -587,6 +651,7 @@ function ConsoleShell({
   };
 
   const ignoreInboxItem = (uid: string) => {
+    setDismissedUids((d) => ({ ...d, [uid]: true }));
     setInbox((prev) => {
       const next = prev.filter((x) => x.uid !== uid);
       if (selectedInboxUid === uid) setSelectedInboxUid(next[0]?.uid || null);
@@ -1106,6 +1171,9 @@ function ConsoleShell({
                                     {m.scope?.repoId ? m.scope.repoId : '个人通用'}
                                   </Tag>
                                   <Tag bordered={false} color={tm.color}>{tm.label}</Tag>
+                                  {(m.tags || []).includes('llm-distilled') && (
+                                    <Tag bordered={false} color="magenta">✨ LLM精炼</Tag>
+                                  )}
                                   {m.state === 'QUARANTINED' && <Tag color="error">已暂停</Tag>}
                                 </Space>
                                 <Text type="secondary" style={{ fontSize: 12 }}>v{m.version}</Text>
@@ -1173,9 +1241,22 @@ function ConsoleShell({
                         { value: 'antigravity', label: '仅 Antigravity' },
                       ]}
                     />
+                    <Select
+                      value={scanMaxSessions}
+                      onChange={setScanMaxSessions}
+                      style={{ width: 130 }}
+                      options={[
+                        { value: 15, label: '最近 15 会话' },
+                        { value: 40, label: '最近 40 会话' },
+                        { value: 80, label: '深度 80 会话' },
+                      ]}
+                    />
                     <Button type="primary" icon={<Sparkles size={14} />} loading={scanning} onClick={scanIntoInbox}>
                       扫描到收件箱
                     </Button>
+                    {scanning && (
+                      <Button danger onClick={cancelScanJob}>停止扫描</Button>
+                    )}
                     <label style={{ display: 'inline-block' }}>
                       <input
                         type="file"
@@ -1203,6 +1284,41 @@ function ConsoleShell({
                     </Button>
                   </Space>
                 </div>
+
+                {scanJob && (scanJob.running || scanJob.processed > 0) && (
+                  <Card size="small" style={{ marginBottom: 16 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+                      <Space size={8} wrap>
+                        <Tag color={scanJob.engine?.startsWith('LLM') ? 'magenta' : 'blue'}>
+                          {scanJob.engine?.startsWith('LLM') ? `✨ ${scanJob.engine}` : `⚙️ ${scanJob.engine}`}
+                        </Tag>
+                        <Text strong style={{ fontSize: 13 }}>{scanJob.currentLabel}</Text>
+                      </Space>
+                      <Space size={10}>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          进度 {scanJob.processed}/{scanJob.total || '?'} · ✨ LLM 命中 {scanJob.llmHits} · 规则 {scanJob.ruleHits}
+                        </Text>
+                        {!scanJob.running && (
+                          <Button type="text" size="small" onClick={() => setScanJob(null)}>关闭</Button>
+                        )}
+                      </Space>
+                    </div>
+                    <Progress
+                      percent={scanJob.total > 0 ? Math.round((scanJob.processed / scanJob.total) * 100) : scanJob.running ? 10 : 100}
+                      status={scanJob.running ? 'active' : 'success'}
+                      size="small"
+                    />
+                    {scanJob.lastLlmError && (
+                      <Alert
+                        type="warning"
+                        showIcon
+                        style={{ marginTop: 10 }}
+                        message={`大模型调用出现 ${scanJob.llmErrors} 次失败（已自动回退离线规则）`}
+                        description={scanJob.lastLlmError}
+                      />
+                    )}
+                  </Card>
+                )}
 
                 {inbox.length === 0 ? (
                   <Card>
@@ -1238,6 +1354,11 @@ function ConsoleShell({
                             >
                               <Space size={4} style={{ marginBottom: 6 }}>
                                 <Tag bordered={false} color="blue">{item.source}</Tag>
+                                {item.usedLlm ? (
+                                  <Tag bordered={false} color="magenta">✨ LLM</Tag>
+                                ) : (
+                                  <Tag bordered={false}>规则</Tag>
+                                )}
                                 {item.repoId && <Tag bordered={false} color="purple">{item.repoId}</Tag>}
                               </Space>
                               <div style={{ fontWeight: 600, fontSize: 13.5, lineHeight: 1.4 }}>{item.title}</div>
@@ -1771,6 +1892,16 @@ function ConsoleShell({
         extra={
           drawerData?.memory && (
             <Space>
+              <Button
+                size="small"
+                type="primary"
+                ghost
+                icon={<Sparkles size={13} />}
+                loading={refiningId === drawerData.memory.id}
+                onClick={() => handleRefineMemory(drawerData.memory.id)}
+              >
+                AI 精炼重写
+              </Button>
               <Button size="small" icon={<FileCode2 size={13} />} onClick={() => generateSkill(drawerData.memory.id)}>
                 导出 Skill
               </Button>
