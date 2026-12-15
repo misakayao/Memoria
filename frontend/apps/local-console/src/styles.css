@@ -172,12 +172,21 @@ body,
   border-inline-end: none !important;
 }
 
-/* 平滑页面入场 */
+/* 平滑页面入场（结束后清除 transform，避免破坏内部 position: sticky） */
 .page-enter {
   animation: pageEnter 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes pageEnter {
   from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
+  to { opacity: 1; transform: none; }
+}
+
+/* 收件箱右侧详情吸顶固定，列表再长也能随时查看当前选中条目 */
+.inbox-detail-sticky {
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
+  max-height: calc(100vh - 108px);
+  overflow-y: auto;
 }

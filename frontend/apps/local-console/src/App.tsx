@@ -1526,8 +1526,10 @@ function ConsoleShell({
                       </Space>
                     </Col>
 
-                    <Col xs={24} md={15}>
-                      {activeInboxItem && (
+                    <Col xs={24} md={15} className="inbox-detail-sticky">
+                      {activeInboxItem && (() => {
+                        const activeIdx = inbox.findIndex((x) => x.uid === activeInboxItem.uid);
+                        return (
                         <Card
                           title={
                             <Space wrap>
@@ -1589,8 +1591,39 @@ function ConsoleShell({
                               <Input.TextArea rows={4} value={activeInboxItem.solution} onChange={(e) => updateInboxItem(activeInboxItem.uid, { solution: e.target.value })} placeholder="结论 / 解法" />
                             </Space>
                           )}
+                          <div
+                            style={{
+                              marginTop: 16,
+                              paddingTop: 12,
+                              borderTop: `1px solid ${borderColor}`,
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              第 {activeIdx + 1} / {inbox.length} 条待审记忆
+                            </Text>
+                            <Space size={8}>
+                              <Button
+                                size="small"
+                                disabled={activeIdx <= 0}
+                                onClick={() => setSelectedInboxUid(inbox[activeIdx - 1].uid)}
+                              >
+                                上一条
+                              </Button>
+                              <Button
+                                size="small"
+                                disabled={activeIdx < 0 || activeIdx >= inbox.length - 1}
+                                onClick={() => setSelectedInboxUid(inbox[activeIdx + 1].uid)}
+                              >
+                                下一条
+                              </Button>
+                            </Space>
+                          </div>
                         </Card>
-                      )}
+                        );
+                      })()}
                     </Col>
                   </Row>
                 )}
