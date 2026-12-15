@@ -332,7 +332,7 @@ async fn main() -> anyhow::Result<()> {
         pid: std::process::id(),
         port: args.port,
         url: format!("http://127.0.0.1:{}", args.port),
-        console_url: format!("http://127.0.0.1:{}/memory#token={}", args.port, token),
+        console_url: format!("http://127.0.0.1:{}/memory/#token={}", args.port, token),
         token: token.clone(),
         user_id,
         started_at: state.started_at,
@@ -383,6 +383,19 @@ async fn main() -> anyhow::Result<()> {
     let console_dist = args
         .console_dir
         .or_else(|| {
+            // 优先在可执行文件同级目录查找（Release 解压后从任意目录启动都能加载新版 AntD 前端）
+            std::env::current_exe().ok().and_then(|exe| {
+                let exe_dir = exe.parent()?;
+                for rel in ["frontend/apps/local-console/dist", "console", "web"] {
+                    let cand = exe_dir.join(rel);
+                    if cand.join("index.html").is_file() {
+                        return Some(cand);
+                    }
+                }
+                None
+            })
+        })
+        .or_else(|| {
             let p = PathBuf::from("frontend/apps/local-console/dist");
             p.join("index.html").is_file().then_some(p)
         });
@@ -399,6 +412,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(path = %dir.display(), "serving built React console at /memory");
         app = app.nest_service("/memory", ServeDir::new(dir));
     } else {
+        tracing::warn!("built frontend dist not found; serving minimal fallback HTML at /memory");
         app = app.route("/memory", get(|| async { Html(FALLBACK_CONSOLE_HTML) }));
     }
 
@@ -424,7 +438,7 @@ async fn main() -> anyhow::Result<()> {
         brand::PRODUCT_NAME_EN,
         args.port
     );
-    tracing::info!("Personal Memory Console: http://127.0.0.1:{}/memory#token={}", args.port, token);
+    tracing::info!("Personal Memory Console: http://127.0.0.1:{}/memory/#token={}", args.port, token);
     tracing::info!("Data dir: {}", data_dir.display());
 
     axum::serve(listener, app).await?;

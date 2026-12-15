@@ -56,17 +56,20 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/memoria-windows-x64/frontend/apps/local-console/dist | Out-Null
           New-Item -ItemType Directory -Force -Path dist/memoria-windows-x64/frontend/apps/enterprise-console/dist | Out-Null
           Copy-Item target/release/memoria.exe,target/release/memoria-daemon.exe,target/release/memoria-server.exe dist/memoria-windows-x64/
-          Copy-Item -Recurse frontend/apps/local-console/dist/* dist/memoria-windows-x64/frontend/apps/local-console/dist/
-          Copy-Item -Recurse frontend/apps/enterprise-console/dist/* dist/memoria-windows-x64/frontend/apps/enterprise-console/dist/
+          Copy-Item -Recurse -Force frontend/apps/local-console/dist/* dist/memoria-windows-x64/frontend/apps/local-console/dist/
+          Copy-Item -Recurse -Force frontend/apps/enterprise-console/dist/* dist/memoria-windows-x64/frontend/apps/enterprise-console/dist/
+          if (-not (Test-Path dist/memoria-windows-x64/frontend/apps/local-console/dist/index.html)) { throw "Missing local-console dist/index.html!" }
           Copy-Item README.md,scripts/fetch-local-model.ps1 dist/memoria-windows-x64/
           @"
           @echo off
-          title 知微 Memoria Local Daemon
-          start "" /B "%~dp0memoria-daemon.exe" --port 3721
+          cd /d "%~dp0"
+          title Memoria Local Daemon
+          taskkill /F /IM memoria-daemon.exe >nul 2>&1
+          start "" /B "%~dp0memoria-daemon.exe" --port 3721 --console-dir "%~dp0frontend\apps\local-console\dist"
           timeout /t 2 /nobreak >nul
           "%~dp0memoria.exe" console --open
           pause
-          "@ | Set-Content -Encoding UTF8 dist/memoria-windows-x64/start-memoria.bat
+          "@ | Set-Content -Encoding ASCII dist/memoria-windows-x64/start-memoria.bat
           Compress-Archive -Path dist/memoria-windows-x64/* -DestinationPath memoria-windows-x64.zip
 
       - uses: actions/upload-artifact@v4

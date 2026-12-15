@@ -293,10 +293,23 @@ fn build_router(state: Arc<ServerState>, console_dir: Option<PathBuf>) -> Router
         .route("/audit-logs", get(list_audit_logs))
         .route_layer(middleware::from_fn_with_state(state.clone(), jwt_auth));
 
-    let console_dist = console_dir.or_else(|| {
-        let p = PathBuf::from("frontend/apps/enterprise-console/dist");
-        p.join("index.html").is_file().then_some(p)
-    });
+    let console_dist = console_dir
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                let exe_dir = exe.parent()?;
+                for rel in ["frontend/apps/enterprise-console/dist", "enterprise-console"] {
+                    let cand = exe_dir.join(rel);
+                    if cand.join("index.html").is_file() {
+                        return Some(cand);
+                    }
+                }
+                None
+            })
+        })
+        .or_else(|| {
+            let p = PathBuf::from("frontend/apps/enterprise-console/dist");
+            p.join("index.html").is_file().then_some(p)
+        });
 
     let mut app = Router::new()
         .route("/health", get(health))
