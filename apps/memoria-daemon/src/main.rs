@@ -2319,15 +2319,31 @@ async fn connect_tool(
                 let obj = val.as_object_mut().ok_or_else(|| anyhow::anyhow!("settings.json 不是合法 JSON 对象"))?;
                 let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
                 if let Some(h) = hooks.as_object_mut() {
-                    let hook_cmd = format!("\"{memoria_bin}\" hook");
+                    let hook_cmd = if tool_id == "codeagent" {
+                        format!("\"{memoria_bin}\" hook codeagent --hook-input stdin")
+                    } else {
+                        format!("\"{memoria_bin}\" hook claude-code")
+                    };
                     for ev in ["UserPromptSubmit", "PostToolUse", "SessionStart"] {
                         let arr = h.entry(ev).or_insert_with(|| json!([]));
                         if let Some(list) = arr.as_array_mut() {
-                            let already = list.iter().any(|x| x.to_string().contains("memoria"));
-                            if !already {
+                            let target_cmd = format!("{hook_cmd} --event {ev}");
+                            // 若之前写过旧版 `memoria hook --event ...`，原地刷新为规范子命令形式
+                            let mut updated = false;
+                            for entry in list.iter_mut() {
+                                if entry.to_string().contains("memoria") {
+                                    *entry = json!({
+                                        "matcher": "*",
+                                        "hooks": [{ "type": "command", "command": target_cmd }]
+                                    });
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            if !updated {
                                 list.push(json!({
                                     "matcher": "*",
-                                    "hooks": [{ "type": "command", "command": format!("{hook_cmd} --event {ev}") }]
+                                    "hooks": [{ "type": "command", "command": target_cmd }]
                                 }));
                             }
                         }

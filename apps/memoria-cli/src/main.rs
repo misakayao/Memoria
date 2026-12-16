@@ -138,11 +138,22 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         commit: bool,
     },
-    /// Agent 生命周期 Hook 适配器（静默降级，始终以 0 退出）
+    /// Agent 生命周期 Hook 适配器（静默降级，始终以 0 退出，绝不阻塞 Agent）
     Hook {
+        /// 可选：显式指定事件名（兼容 `memoria hook --event UserPromptSubmit`）
+        #[arg(long, global = true)]
+        event: Option<String>,
+        /// 可选：输入方式（兼容 `--hook-input stdin`）
+        #[arg(long = "hook-input", global = true)]
+        hook_input: Option<String>,
+        /// 可选：指定 Agent 类型（claude-code / codeagentcli / gemini-cli）
+        #[arg(long, global = true)]
+        agent: Option<String>,
         #[command(subcommand)]
-        agent: HookAgent,
+        subagent: Option<HookAgent>,
     },
+    /// 启动本地 MCP Server（stdio JSON-RPC，供 OpenCode / Codex / Cursor / Gemini 调用共享记忆）
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -150,10 +161,7 @@ enum HookAgent {
     /// 适配 Claude Code Lifecycle Hooks（从 stdin 读取 JSON）
     ClaudeCode,
     /// 适配内部 CodeAgentCLI Hooks（支持 --hook-input stdin）
-    Codeagent {
-        #[arg(long = "hook-input", default_value = "stdin")]
-        hook_input: String,
-    },
+    Codeagent,
     /// 适配 Gemini CLI Hooks（BeforeAgent / AfterTool / AfterAgent）
     GeminiCli,
 }
@@ -214,20 +222,37 @@ fn api_patch(info: &DaemonInfo, path: &str, body: &Value) -> Result<Value> {
 }
 
 fn main() {
-    let cli = Cli::parse();
-    // Hook 模式保证零摩擦降级：任何错误都静默退出 0，不阻塞 Agent
-    if let Cmd::Hook { agent } = cli.cmd {
-        match agent {
-            HookAgent::ClaudeCode => {
-                let _ = handle_agent_hook(cli.data_dir, "claude-code");
+    let is_hook_invocation = std::env::args().nth(1).as_deref() == Some("hook");
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            // Hook 模式绝对不允许返回非 0 退出码（否则会阻塞 Claude Code / CodeAgentCLI 提交 prompt）
+            if is_hook_invocation {
+                return;
             }
-            HookAgent::Codeagent { .. } => {
-                let _ = handle_agent_hook(cli.data_dir, "codeagentcli");
-            }
-            HookAgent::GeminiCli => {
-                let _ = handle_agent_hook(cli.data_dir, "gemini-cli");
-            }
+            e.exit();
         }
+    };
+    // Hook 模式保证零摩擦降级：任何错误都静默退出 0，不阻塞 Agent
+    if let Cmd::Hook {
+        event,
+        hook_input: _,
+        agent,
+        subagent,
+    } = cli.cmd
+    {
+        let agent_type = match subagent {
+            Some(HookAgent::ClaudeCode) => "claude-code",
+            Some(HookAgent::Codeagent) => "codeagentcli",
+            Some(HookAgent::GeminiCli) => "gemini-cli",
+            None => agent.as_deref().unwrap_or("claude-code"),
+        };
+        let _ = handle_agent_hook(cli.data_dir, agent_type, event.as_deref());
+        return;
+    }
+
+    if let Cmd::Mcp = cli.cmd {
+        let _ = run_mcp_server(cli.data_dir);
         return;
     }
 
@@ -255,7 +280,7 @@ fn run(cli: Cli) -> Result<()> {
 
     let info = load_daemon_info(cli.data_dir)?;
     match cli.cmd {
-        Cmd::Init { .. } | Cmd::Doctor => unreachable!(),
+        Cmd::Init { .. } | Cmd::Doctor | Cmd::Hook { .. } | Cmd::Mcp => unreachable!(),
         Cmd::Status => {
             let d = api_get(&info, "/dashboard")?;
             println!("{} ({}) · {}", brand::PRODUCT_NAME_ZH, brand::PRODUCT_NAME_EN, brand::SLOGAN_ZH);
@@ -496,7 +521,6 @@ fn run(cli: Cli) -> Result<()> {
                 println!("\n用法示例：\n  memoria distill --session <SESSION_ID> --commit\n  memoria distill --file ./chat.md --commit\n  memoria distill --scan-claude --commit\n  memoria distill --scan-codeagent --commit\n  memoria distill --scan-all --commit");
             }
         }
-        Cmd::Hook { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -506,20 +530,30 @@ fn run(cli: Cli) -> Result<()> {
 /// - `PostToolUse` / `AfterTool`: 记录工具执行 / 文件变更事件
 /// - `SessionStart`: 记录 `SessionStarted`
 /// - `Stop` / `AfterAgent`: 记录 `SessionEnded` 并触发规则蒸馏
-fn handle_agent_hook(data_dir: Option<PathBuf>, agent_type: &str) -> Result<()> {
+fn handle_agent_hook(
+    data_dir: Option<PathBuf>,
+    agent_type: &str,
+    event_override: Option<&str>,
+) -> Result<()> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
-    if input.trim().is_empty() {
-        return Ok(());
-    }
-    let v: Value = serde_json::from_str(&input)?;
+    let v: Value = if input.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&input).unwrap_or_else(|_| json!({}))
+    };
     let info = load_daemon_info(data_dir)?;
     let hook_event = v
         .get("hook_event_name")
         .or_else(|| v.get("hookEventName"))
         .or_else(|| v.get("event"))
         .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or(event_override)
         .unwrap_or("");
+    if hook_event.is_empty() {
+        return Ok(());
+    }
     let session_id = v
         .get("session_id")
         .or_else(|| v.get("sessionId"))
@@ -1084,9 +1118,310 @@ fn detect_local_ollama_embed_model() -> Option<String> {
     None
 }
 
+/// 本地 MCP Server（JSON-RPC 2.0 over stdio），供 OpenCode / Codex / Cursor / Gemini 调用知微共享记忆。
+fn run_mcp_server(data_dir: Option<PathBuf>) -> Result<()> {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 兼容 Content-Length LSP 帧与换行分隔 JSON-RPC
+        let payload = if let Some(len_str) = trimmed.strip_prefix("Content-Length:") {
+            let content_len: usize = len_str.trim().parse().unwrap_or(0);
+            // 读取直到空行
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            if content_len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; content_len];
+            if reader.read_exact(&mut buf).is_err() {
+                break;
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        } else {
+            trimmed.to_string()
+        };
+
+        let Ok(req) = serde_json::from_str::<Value>(&payload) else {
+            continue;
+        };
+        if let Some(resp) = handle_mcp_request(&req, data_dir.clone()) {
+            let out = serde_json::to_string(&resp)?;
+            writeln!(writer, "{out}")?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_mcp_request(req: &Value, data_dir: Option<PathBuf>) -> Option<Value> {
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let id = req.get("id").cloned();
+    // Notification 没有 id，不返回响应
+    if method.starts_with("notifications/") || id.is_none() {
+        return None;
+    }
+    let id = id.unwrap();
+
+    match method {
+        "initialize" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "memoria",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        })),
+        "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "memoria_search",
+                        "description": "检索知微(Memoria)本地及团队工程记忆，返回最相关的历史避坑、架构决策与排障经验。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string", "description": "当前任务描述、报错信息或关键词" },
+                                "repoId": { "type": "string", "description": "可选：项目或仓库名" },
+                                "topK": { "type": "integer", "description": "返回条数，默认 5" }
+                            },
+                            "required": ["query"]
+                        }
+                    },
+                    {
+                        "name": "memoria_add",
+                        "description": "将一条经过验证的工程经验、避坑方案或规范沉淀到知微(Memoria)本地记忆库。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string", "description": "简洁标题" },
+                                "problem": { "type": "string", "description": "问题现象或触发场景" },
+                                "rootCause": { "type": "string", "description": "可选：根本原因" },
+                                "solution": { "type": "string", "description": "具体可执行的解决方案" },
+                                "antiPattern": { "type": "string", "description": "可选：反模式提醒" },
+                                "repoId": { "type": "string", "description": "可选：所属项目名（留空存入个人通用库）" },
+                                "memoryType": { "type": "string", "enum": ["TROUBLESHOOTING", "EXPERIENCE", "CONSTRAINT", "CONVENTION", "PREFERENCE"] }
+                            },
+                            "required": ["title", "problem", "solution"]
+                        }
+                    },
+                    {
+                        "name": "memoria_list",
+                        "description": "列出知微(Memoria)本地记忆库中的工程经验。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "q": { "type": "string", "description": "可选：筛选关键词" }
+                            }
+                        }
+                    }
+                ]
+            }
+        })),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let text = execute_mcp_tool(tool_name, &args, data_dir);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": text }]
+                }
+            }))
+        }
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+        })),
+    }
+}
+
+fn execute_mcp_tool(tool_name: &str, args: &Value, data_dir: Option<PathBuf>) -> String {
+    let info = match load_daemon_info(data_dir) {
+        Ok(i) => i,
+        Err(e) => return format!("知微本地服务未启动：{e}"),
+    };
+    match tool_name {
+        "memoria_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let ws = inspect_workspace(&cwd);
+            let repo_id = args
+                .get("repoId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .or(ws.repo_id);
+            let top_k = args.get("topK").and_then(|v| v.as_u64()).unwrap_or(5);
+            match api_post(
+                &info,
+                "/retrieve",
+                &json!({
+                    "query": query,
+                    "repoId": repo_id,
+                    "techStack": ws.tech_stack,
+                    "topK": top_k
+                }),
+            ) {
+                Ok(res) => {
+                    if let Some(inj) = res["injection"].as_str().filter(|s| !s.trim().is_empty()) {
+                        inj.to_string()
+                    } else {
+                        "未检索到匹配的工程记忆。".into()
+                    }
+                }
+                Err(e) => format!("检索失败：{e}"),
+            }
+        }
+        "memoria_add" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let problem = args.get("problem").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let solution = args.get("solution").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let repo_id = args
+                .get("repoId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string());
+            let pool = if repo_id.is_some() { Pool::L1Repo } else { Pool::L1Personal };
+            let mtype: MemoryType = args
+                .get("memoryType")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(MemoryType::Experience);
+            let draft = MemoryDraft {
+                pool: Some(pool),
+                memory_type: Some(mtype),
+                title: title.into(),
+                problem: problem.into(),
+                root_cause: args.get("rootCause").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                solution: solution.into(),
+                anti_pattern: args.get("antiPattern").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                repo_id,
+                ..Default::default()
+            };
+            match serde_json::to_value(draft).and_then(|v| Ok(v)) {
+                Ok(body) => match api_post(&info, "/memories", &body) {
+                    Ok(saved) => format!(
+                        "已保存记忆：{} (id={})",
+                        saved["title"].as_str().unwrap_or(title),
+                        saved["id"].as_str().unwrap_or("")
+                    ),
+                    Err(e) => format!("保存记忆失败：{e}"),
+                },
+                Err(e) => format!("序列化失败：{e}"),
+            }
+        }
+        "memoria_list" => {
+            let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let path = if q.is_empty() {
+                "/memories".to_string()
+            } else {
+                format!("/memories?q={q}")
+            };
+            match api_get(&info, &path) {
+                Ok(val) => {
+                    let arr = val.as_array().cloned().unwrap_or_default();
+                    if arr.is_empty() {
+                        return "当前暂无已保存的工程记忆。".into();
+                    }
+                    arr.iter()
+                        .take(20)
+                        .map(|m| {
+                            format!(
+                                "- [{}] {} — {}",
+                                m["memoryType"].as_str().unwrap_or("EXPERIENCE"),
+                                m["title"].as_str().unwrap_or(""),
+                                m["solution"].as_str().unwrap_or("")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                Err(e) => format!("列表查询失败：{e}"),
+            }
+        }
+        _ => format!("未知工具：{tool_name}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_all_hook_cli_forms() {
+        // 兼容 Web UI 写入的 `memoria hook --event UserPromptSubmit`
+        let c1 = Cli::try_parse_from(["memoria", "hook", "--event", "UserPromptSubmit"]).unwrap();
+        assert!(matches!(c1.cmd, Cmd::Hook { event: Some(ref e), subagent: None, .. } if e == "UserPromptSubmit"));
+
+        // 兼容 `memoria hook codeagent --hook-input stdin --event UserPromptSubmit`
+        let c2 = Cli::try_parse_from([
+            "memoria",
+            "hook",
+            "codeagent",
+            "--hook-input",
+            "stdin",
+            "--event",
+            "UserPromptSubmit",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c2.cmd,
+            Cmd::Hook { event: Some(ref e), subagent: Some(HookAgent::Codeagent), .. } if e == "UserPromptSubmit"
+        ));
+
+        // 兼容 `memoria hook claude-code`
+        let c3 = Cli::try_parse_from(["memoria", "hook", "claude-code"]).unwrap();
+        assert!(matches!(c3.cmd, Cmd::Hook { subagent: Some(HookAgent::ClaudeCode), .. }));
+
+        // 兼容 `memoria mcp`
+        let c4 = Cli::try_parse_from(["memoria", "mcp"]).unwrap();
+        assert!(matches!(c4.cmd, Cmd::Mcp));
+    }
+
+    #[test]
+    fn mcp_initialize_and_tools_list_work() {
+        let init = handle_mcp_request(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "memoria");
+
+        let list = handle_mcp_request(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+    }
 
     #[test]
     fn merges_codeagent_and_claude_hooks_idempotently() {
